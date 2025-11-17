@@ -16,60 +16,19 @@ from ray.rllib.utils.typing import ModelConfigDict, TensorType
 from ray.rllib.policy.view_requirement import ViewRequirement
 
 try:
-    from torch.cuda.amp import autocast
+    from torch.amp import autocast 
     AMP_AVAILABLE = True
 except ImportError:
-    class autocast:
-        def __init__(self, *args, **kwargs): pass
-        def __enter__(self): pass
-        def __exit__(self, *args): pass
-    AMP_AVAILABLE = False
-    print("Warning: torch.cuda.amp not available. AMP disabled.")
-
-
-class NoisyLinear(nn.Module):
-    def __init__(self, in_features: int, out_features: int, std_init: float = 0.5):
-        super().__init__()
-        self.in_features = in_features
-        self.out_features = out_features
-        self.std_init = std_init
-
-        self.weight_mu = nn.Parameter(torch.empty(out_features, in_features))
-        self.weight_sigma = nn.Parameter(torch.empty(out_features, in_features))
-        self.register_buffer('weight_epsilon', torch.empty(out_features, in_features))
-
-        self.bias_mu = nn.Parameter(torch.empty(out_features))
-        self.bias_sigma = nn.Parameter(torch.empty(out_features))
-        self.register_buffer('bias_epsilon', torch.empty(out_features))
-
-        self.reset_parameters()
-        self.reset_noise()
-
-    def reset_parameters(self):
-        mu_range = 1.0 / math.sqrt(self.in_features)
-        nn.init.uniform_(self.weight_mu, -mu_range, mu_range)
-        nn.init.uniform_(self.bias_mu, -mu_range, mu_range)
-        nn.init.constant_(self.weight_sigma, self.std_init / math.sqrt(self.in_features))
-        nn.init.constant_(self.bias_sigma, self.std_init / math.sqrt(self.out_features))
-
-    def _scale_noise(self, size: int) -> torch.Tensor:
-        x = torch.randn(size)
-        return x.sign().mul(x.abs().sqrt())
-
-    def reset_noise(self):
-        epsilon_in = self._scale_noise(self.in_features)
-        epsilon_out = self._scale_noise(self.out_features)
-        self.weight_epsilon.copy_(epsilon_out.outer(epsilon_in))
-        self.bias_epsilon.copy_(epsilon_out)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.training:
-            weight = self.weight_mu + self.weight_sigma * self.weight_epsilon
-            bias = self.bias_mu + self.bias_sigma * self.bias_epsilon
-        else:
-            weight = self.weight_mu
-            bias = self.bias_mu
-        return F.linear(x, weight, bias)
+    try:
+        from torch.cuda.amp import autocast
+        AMP_AVAILABLE = True
+    except ImportError:
+        class autocast:
+            def __init__(self, *args, **kwargs): pass
+            def __enter__(self): pass
+            def __exit__(self, *args): pass
+        AMP_AVAILABLE = False
+        print("Warning: torch.cuda.amp or torch.amp not available. AMP disabled.")
 
 
 class CompactS6Layer(nn.Module):
@@ -162,7 +121,6 @@ class GFootballMamba(TorchRNN, nn.Module):
             for _ in range(self.num_mamba_layers)
         ])
         
-        self.use_noisy = cfg.get("use_noisy", True)
         self.use_distributional = cfg.get("use_distributional", True)
         self.v_min = cfg.get("v_min", -10.0)
         self.v_max = cfg.get("v_max", 10.0)
@@ -172,8 +130,7 @@ class GFootballMamba(TorchRNN, nn.Module):
         self.head_activation = self._get_activation(cfg.get("head_activation", "silu"))
         self.final_norm = nn.LayerNorm(self.d_model, eps=1e-5)
         
-        head_layer_cls = NoisyLinear if self.use_noisy else nn.Linear
-        print(f"Using {'NoisyLinear' if self.use_noisy else 'Linear'} for model heads.")
+        head_layer_cls = nn.Linear
 
         self.policy_head = self._build_mlp(
             self.d_model,
@@ -203,8 +160,9 @@ class GFootballMamba(TorchRNN, nn.Module):
         self.state_size = self.d_model * self.mamba_state
         
         total_params = sum(p.numel() for p in self.parameters())
+
         print(f"[GFootballMamba] Total params: {total_params/1e6:.2f}M, "
-              f"NoisyNets={self.use_noisy}, Distributional={self.use_distributional}")
+              f"Distributional={self.use_distributional}")
         
         if weights_path and os.path.exists(weights_path):
             print(f"\n--- [GFootballMamba] Lade vortrainierte Gewichte von: {weights_path} ---")
@@ -215,9 +173,9 @@ class GFootballMamba(TorchRNN, nn.Module):
                 
                 print(f"[GFootballMamba] Gewichte geladen.")
                 if missing_keys:
-                    print(f"  > Fehlende Schlüssel (im Modell, nicht in .pth): {missing_keys}")
+                        print(f"  > Fehlende Schlüssel (im Modell, nicht in .pth): {missing_keys}")
                 if unexpected_keys:
-                    print(f"  > Unerwartete Schlüssel (in .pth, nicht im Modell): {unexpected_keys}")
+                        print(f"  > Unerwartete Schlüssel (in .pth, nicht im Modell): {unexpected_keys}")
                 print("-------------------------------------------------------------------\n")
                 
             except Exception as e:
@@ -263,15 +221,6 @@ class GFootballMamba(TorchRNN, nn.Module):
     def get_initial_state(self) -> List[TensorType]:
         return [torch.zeros(self.state_size) for _ in range(self.num_mamba_layers)]
         
-    def reset_noise(self):
-        if self.use_noisy:
-            for module in self.policy_head.modules():
-                if isinstance(module, NoisyLinear):
-                    module.reset_noise()
-            for module in self.value_head.modules():
-                if isinstance(module, NoisyLinear):
-                    module.reset_noise()
-
     @override(TorchModelV2)
     def forward(self, input_dict: Dict[str, TensorType], state: List[TensorType],
                 seq_lens: TensorType) -> Tuple[TensorType, List[TensorType]]:
@@ -303,10 +252,12 @@ class GFootballMamba(TorchRNN, nn.Module):
 
             seq_mask = torch.arange(T_max_pad, device=device).unsqueeze(0) < seq_lens.unsqueeze(1)
             BT = B_pad * T_max_pad
+            B, T_max = B_pad, T_max_pad # Wichtig: B und T_max aktualisieren
         else:
             prev_actions = prev_actions_input.long().view(B, T_max)
         
-        with autocast(enabled=AMP_AVAILABLE and device.type == 'cuda', dtype=torch.bfloat16):
+        # --- autocast-Aufruf aktualisiert ---
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=AMP_AVAILABLE and device.type == 'cuda'):
             
             mlp_features = self.mlp_encoder(obs_flat)
             pa_emb = self.prev_action_embed(prev_actions.view(BT))
