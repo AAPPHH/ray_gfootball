@@ -284,15 +284,25 @@ class GFootballPolicyValueNet(nn.Module):
             in_dim = hidden_dim
         policy_layers.append(nn.Linear(in_dim, config.num_actions))
         self.policy_head = nn.Sequential(*policy_layers)
+        
+        # Two separate value heads: dense (reward_type=0) and sparse (reward_type=1)
         self.num_value_heads = 5
+        self.num_reward_types = 2
         value_hidden = config.value_hidden[0] if config.value_hidden else 256
-        self.value_fc1 = nn.Linear(self.mamba.output_dim, value_hidden * self.num_value_heads)
+        
+        # Dense value head (for scoring,checkpoints rewards)
+        self.value_fc1_dense = nn.Linear(self.mamba.output_dim, value_hidden * self.num_value_heads)
+        # Sparse value head (for scoring only rewards)
+        self.value_fc1_sparse = nn.Linear(self.mamba.output_dim, value_hidden * self.num_value_heads)
+        
         if config.use_distributional:
-            self.value_fc2 = nn.Linear(value_hidden * self.num_value_heads, config.num_atoms * self.num_value_heads)
+            self.value_fc2_dense = nn.Linear(value_hidden * self.num_value_heads, config.num_atoms * self.num_value_heads)
+            self.value_fc2_sparse = nn.Linear(value_hidden * self.num_value_heads, config.num_atoms * self.num_value_heads)
             self.register_buffer('value_support', torch.linspace(config.v_min, config.v_max, config.num_atoms))
             self.value_out_dim = config.num_atoms
         else:
-            self.value_fc2 = nn.Linear(value_hidden * self.num_value_heads, self.num_value_heads)
+            self.value_fc2_dense = nn.Linear(value_hidden * self.num_value_heads, self.num_value_heads)
+            self.value_fc2_sparse = nn.Linear(value_hidden * self.num_value_heads, self.num_value_heads)
             self.value_support = None
             self.value_out_dim = 1
         self._init_weights()
@@ -307,8 +317,11 @@ class GFootballPolicyValueNet(nn.Module):
             elif isinstance(module, nn.Embedding):
                 nn.init.normal_(module.weight, std=0.02)
         nn.init.orthogonal_(self.policy_head[-1].weight, gain=0.01)
-        nn.init.orthogonal_(self.value_fc1.weight, gain=math.sqrt(2))
-        nn.init.orthogonal_(self.value_fc2.weight, gain=1.0)
+        # Init both value heads
+        nn.init.orthogonal_(self.value_fc1_dense.weight, gain=math.sqrt(2))
+        nn.init.orthogonal_(self.value_fc2_dense.weight, gain=1.0)
+        nn.init.orthogonal_(self.value_fc1_sparse.weight, gain=math.sqrt(2))
+        nn.init.orthogonal_(self.value_fc2_sparse.weight, gain=1.0)
 
     def _normalize_obs(self, obs):
         if obs.dim() == 1:
@@ -334,7 +347,7 @@ class GFootballPolicyValueNet(nn.Module):
         else:
             raise ValueError("Index must be 0D, 1D, or 2D")
 
-    def forward(self, obs, features, stage_idx, prev_action=None, hidden_state=None, return_hidden=False):
+    def forward(self, obs, features, stage_idx, prev_action=None, hidden_state=None, return_hidden=False, reward_type=None):
         obs, squeeze = self._normalize_obs(obs)
         B, L, _ = obs.shape
         device = obs.device
@@ -345,6 +358,17 @@ class GFootballPolicyValueNet(nn.Module):
             features = features.unsqueeze(1)
         stage_idx = self._normalize_index(stage_idx, B, L, device, 0)
         prev_action = self._normalize_index(prev_action, B, L, device, 0)
+        
+        # Normalize reward_type
+        if reward_type is None:
+            reward_type = torch.zeros(B, dtype=torch.long, device=device)
+        elif isinstance(reward_type, int):
+            reward_type = torch.full((B,), reward_type, dtype=torch.long, device=device)
+        elif isinstance(reward_type, torch.Tensor):
+            if reward_type.dim() == 0:
+                reward_type = reward_type.expand(B)
+            reward_type = reward_type.long().to(device)
+        
         with torch.amp.autocast('cuda', enabled=use_amp):
             stage_emb = self.stage_embedding(stage_idx)
             action_emb = self.action_embedding(prev_action)
@@ -355,18 +379,44 @@ class GFootballPolicyValueNet(nn.Module):
         with torch.amp.autocast('cuda', enabled=use_amp):
             x_amp = x
             logits = self.policy_head(x_amp)
-            v = F.relu(self.value_fc1(x_amp))
-            v = self.value_fc2(v)
-            Bs, Ls = v.shape[:2]
-            v = v.view(Bs, Ls, self.num_value_heads, self.value_out_dim)
+            
+            # Compute values for both heads
+            v_dense = F.relu(self.value_fc1_dense(x_amp))
+            v_dense = self.value_fc2_dense(v_dense)
+            v_sparse = F.relu(self.value_fc1_sparse(x_amp))
+            v_sparse = self.value_fc2_sparse(v_sparse)
+            
+            Bs, Ls = v_dense.shape[:2]
+            v_dense = v_dense.view(Bs, Ls, self.num_value_heads, self.value_out_dim)
+            v_sparse = v_sparse.view(Bs, Ls, self.num_value_heads, self.value_out_dim)
+            
             if self.config.use_distributional:
-                value_logits = v.mean(dim=2)
-                value_probs = F.softmax(value_logits, dim=-1)
-                value = (value_probs * self.value_support).sum(-1, keepdim=True)
+                value_logits_dense = v_dense.mean(dim=2)
+                value_probs_dense = F.softmax(value_logits_dense, dim=-1)
+                value_dense = (value_probs_dense * self.value_support).sum(-1, keepdim=True)
+                
+                value_logits_sparse = v_sparse.mean(dim=2)
+                value_probs_sparse = F.softmax(value_logits_sparse, dim=-1)
+                value_sparse = (value_probs_sparse * self.value_support).sum(-1, keepdim=True)
             else:
-                value = v.mean(dim=2)
+                value_dense = v_dense.mean(dim=2)
+                value_sparse = v_sparse.mean(dim=2)
+                value_logits_dense = None
+                value_logits_sparse = None
+            
+            # Select value based on reward_type
+            # reward_type: [B] -> expand to [B, L, 1] for proper selection
+            rt_expanded = reward_type.view(B, 1, 1).expand(B, Ls, 1)
+            value = torch.where(rt_expanded == 0, value_dense, value_sparse)
+            
+            if self.config.use_distributional:
+                rt_logits = reward_type.view(B, 1, 1).expand(B, Ls, self.config.num_atoms)
+                value_logits = torch.where(rt_logits == 0, value_logits_dense, value_logits_sparse)
+            else:
                 value_logits = None
+            
             log_probs = F.log_softmax(logits, dim=-1)
+        
         logits, value, log_probs = logits.float(), value.float(), log_probs.float()
         if squeeze:
             logits, value, log_probs = logits.squeeze(1), value.squeeze(1), log_probs.squeeze(1)
@@ -379,8 +429,8 @@ class GFootballPolicyValueNet(nn.Module):
             result['hidden_state'] = new_hidden
         return result
 
-    def get_action(self, obs, features, stage_idx, prev_action=None, hidden_state=None, deterministic=False):
-        output = self.forward(obs, features, stage_idx, prev_action, hidden_state, return_hidden=True)
+    def get_action(self, obs, features, stage_idx, prev_action=None, hidden_state=None, deterministic=False, reward_type=None):
+        output = self.forward(obs, features, stage_idx, prev_action, hidden_state, return_hidden=True, reward_type=reward_type)
         logits = output['logits']
         if torch.isnan(logits).any():
             logits = torch.zeros_like(logits)
@@ -389,8 +439,8 @@ class GFootballPolicyValueNet(nn.Module):
         action = logits.argmax(dim=-1) if deterministic else dist.sample()
         return action, dist.log_prob(action), output['value'], output.get('hidden_state')
 
-    def evaluate_actions(self, obs, features, stage_idx, actions, prev_action=None, hidden_state=None):
-        output = self.forward(obs, features, stage_idx, prev_action, hidden_state)
+    def evaluate_actions(self, obs, features, stage_idx, actions, prev_action=None, hidden_state=None, reward_type=None):
+        output = self.forward(obs, features, stage_idx, prev_action, hidden_state, reward_type=reward_type)
         logits = output['logits'].clamp(min=-20.0, max=20.0)
         dist = Categorical(logits=logits)
         return dist.log_prob(actions), dist.entropy(), output['value']
@@ -413,6 +463,12 @@ class StageConfig:
     right_agents: int = 0
     max_steps: int = 3000
     rewards: str = "scoring,checkpoints"
+    reward_type: int = -1
+
+    def __post_init__(self):
+        if self.reward_type == -1:
+            self.reward_type = 1 if self.rewards == "scoring" else 0
+
 
 def get_default_stages():
     return [
@@ -426,10 +482,10 @@ def get_default_stages():
         StageConfig(7, "academy_counterattack_hard", "simple115v2", 4, 0, 600),
         StageConfig(8, "academy_single_goal_versus_lazy", "simple115v2", 4, 0, 1000),
         StageConfig(9, "academy_single_goal_versus_lazy", "simple115v2", 11, 0, 1000),
-        StageConfig(10, "academy_single_goal_versus_lazy", "simple115v2", 11, 0, 1000, "scoring"),
-        StageConfig(11, "11_vs_11_easy_stochastic", "simple115v2", 11, 0, 3000, "scoring"),
-        StageConfig(12, "11_vs_11_stochastic", "simple115v2", 11, 0, 3000, "scoring"),
-        StageConfig(13, "11_vs_11_hard_stochastic", "simple115v2", 11, 0, 3000, "scoring"),
+        StageConfig(10, "academy_single_goal_versus_lazy", "simple115v2", 11, 0, 1000, "scoring"),  # reward_type=1 auto
+        StageConfig(11, "11_vs_11_easy_stochastic", "simple115v2", 11, 0, 3000, "scoring"),  # reward_type=1 auto
+        StageConfig(12, "11_vs_11_stochastic", "simple115v2", 11, 0, 3000, "scoring"),  # reward_type=1 auto
+        StageConfig(13, "11_vs_11_hard_stochastic", "simple115v2", 11, 0, 3000, "scoring"),  # reward_type=1 auto
     ]
 
 @dataclass
@@ -785,7 +841,7 @@ class SamplerWorker:
 
     def collect_trajectory(self, trajectory_length, curriculum_controller):
         obs_list, feature_list, action_list, reward_list, done_list = [], [], [], [], []
-        value_list, log_prob_list, stage_list, mask_list = [], [], [], []
+        value_list, log_prob_list, stage_list, mask_list, reward_type_list = [], [], [], [], []
         episode_returns, episode_wins, episode_lengths, episode_stages, episode_max_rewards = [], [], [], [], []
         steps, ep_max_reward = 0, -float('inf')
         while steps < trajectory_length:
@@ -793,13 +849,17 @@ class SamplerWorker:
                 self._setup_env(StageConfig(**ray.get(curriculum_controller.get_stage.remote())))
                 ep_max_reward = -float('inf')
             num_agents = self.current_stage.left_agents
+            current_reward_type = self.current_stage.reward_type
             stage_tensor = torch.tensor(self.current_stage.stage_id, device=self.device)
+            reward_type_tensor = torch.tensor(current_reward_type, device=self.device)
+            
             if num_agents == 1:
                 obs_tensor = torch.from_numpy(self.current_obs[0]).float().to(self.device)
                 feature_tensor = torch.from_numpy(self.current_features[0]).float().to(self.device)
                 with torch.no_grad():
                     action, log_prob, value, self.hidden_state = self.model.get_action(
-                        obs_tensor, feature_tensor, stage_tensor, prev_action=self.prev_action, hidden_state=self.hidden_state
+                        obs_tensor, feature_tensor, stage_tensor, prev_action=self.prev_action, 
+                        hidden_state=self.hidden_state, reward_type=reward_type_tensor
                     )
                 action_int, log_prob_float, value_float = action.item(), log_prob.item(), value.item()
                 action_full = np.zeros(self.MAX_AGENTS, dtype=np.int64)
@@ -811,9 +871,11 @@ class SamplerWorker:
             else:
                 obs_batch = torch.from_numpy(self.current_obs[:num_agents]).float().to(self.device)
                 feat_batch = torch.from_numpy(self.current_features[:num_agents]).float().to(self.device)
+                reward_type_batch = torch.full((num_agents,), current_reward_type, device=self.device)
                 with torch.no_grad():
                     actions, log_probs, values, _ = self.model.get_action(
-                        obs_batch, feat_batch, stage_tensor, prev_action=None, hidden_state=None
+                        obs_batch, feat_batch, stage_tensor, prev_action=None, hidden_state=None,
+                        reward_type=reward_type_batch
                     )
                 action_full = np.zeros(self.MAX_AGENTS, dtype=np.int64)
                 log_prob_full = np.zeros(self.MAX_AGENTS, dtype=np.float32)
@@ -851,6 +913,7 @@ class SamplerWorker:
             log_prob_list.append(log_prob_full)
             stage_list.append(self.current_stage.stage_id)
             mask_list.append(mask_full)
+            reward_type_list.append(current_reward_type)
             self.prev_action = torch.tensor(action_full[0], device=self.device)
             steps += 1
             if episode_done:
@@ -868,7 +931,8 @@ class SamplerWorker:
             'actions': np.array(action_list, dtype=np.int64), 'rewards': np.array(reward_list, dtype=np.float32),
             'dones': np.array(done_list, dtype=np.float32), 'values': np.array(value_list, dtype=np.float32),
             'log_probs': np.array(log_prob_list, dtype=np.float32), 'stage_ids': np.array(stage_list, dtype=np.int64),
-            'agent_masks': np.array(mask_list, dtype=np.float32), 'worker_id': self.worker_id,
+            'agent_masks': np.array(mask_list, dtype=np.float32), 'reward_types': np.array(reward_type_list, dtype=np.int64),
+            'worker_id': self.worker_id,
             'episode_returns': episode_returns, 'episode_wins': episode_wins, 'episode_lengths': episode_lengths,
             'episode_stages': episode_stages, 'episode_max_rewards': episode_max_rewards
         }
@@ -959,6 +1023,7 @@ class Learner:
         print(f"  EMA: decay={self.ema_decay}")
         print(f"  Segment Checkpointing: {model_config.get('segment_size', 16)} steps")
         print(f"  Mixed Precision: encoder/heads=fp16, mamba=fp32")
+        print(f"  Dual Value Heads: dense (reward_type=0), sparse (reward_type=1)")
     
     def _update_ema(self):
         if not self.ema_enabled or self.update_count < self.ema_start_step:
@@ -981,7 +1046,8 @@ class Learner:
         obs = batch['obs'][idx]
         stage_ids = batch['stage_ids'][idx]
         actions = batch['actions'][idx]
-        log_probs, _, values = self.model.evaluate_actions(obs, features, stage_ids, actions)
+        reward_types = batch['reward_types'][idx]
+        log_probs, _, values = self.model.evaluate_actions(obs, features, stage_ids, actions, reward_type=reward_types)
         loss = -log_probs.mean() + values.mean()
         loss.backward()
         grad = features.grad.abs().mean(dim=0).cpu().numpy()
@@ -1038,7 +1104,7 @@ class Learner:
     def _compute_vtrace_batch(self, trajectories):
         gamma, rho_bar, c_bar = self.config.gamma, self.config.rho_bar, self.config.c_bar
         all_obs, all_features, all_actions = [], [], []
-        all_rewards, all_dones, all_behavior_log_probs, all_stage_ids = [], [], [], []
+        all_rewards, all_dones, all_behavior_log_probs, all_stage_ids, all_reward_types = [], [], [], [], []
         traj_boundaries = [0]
         for traj in trajectories:
             masks = traj['agent_masks']
@@ -1053,6 +1119,8 @@ class Learner:
             all_dones.append(traj['dones'].reshape(-1)[mask_flat])
             all_behavior_log_probs.append(traj['log_probs'].reshape(-1)[mask_flat])
             all_stage_ids.append(np.repeat(traj['stage_ids'], A)[mask_flat])
+            # Expand reward_types to match agent dimension
+            all_reward_types.append(np.repeat(traj['reward_types'], A)[mask_flat])
             traj_boundaries.append(traj_boundaries[-1] + mask_flat.sum())
         if not all_obs:
             return None
@@ -1063,8 +1131,9 @@ class Learner:
         dones = torch.from_numpy(np.concatenate(all_dones)).float().to(self.device, non_blocking=True)
         behavior_log_probs = torch.from_numpy(np.concatenate(all_behavior_log_probs)).float().to(self.device, non_blocking=True)
         stage_ids = torch.from_numpy(np.concatenate(all_stage_ids)).long().to(self.device, non_blocking=True)
+        reward_types = torch.from_numpy(np.concatenate(all_reward_types)).long().to(self.device, non_blocking=True)
         with torch.no_grad():
-            target_log_probs, _, values = self.model.evaluate_actions(obs, features, stage_ids, actions)
+            target_log_probs, _, values = self.model.evaluate_actions(obs, features, stage_ids, actions, reward_type=reward_types)
         target_log_probs, values = target_log_probs.float(), values.float()
         log_ratios = (target_log_probs - behavior_log_probs).clamp(-20, 20)
         ratios = torch.exp(log_ratios)
@@ -1091,6 +1160,7 @@ class Learner:
         return {
             'obs': obs, 'features': features, 'actions': actions, 'stage_ids': stage_ids,
             'advantages': pg_advantages, 'vtrace_targets': vtrace_targets, 'rho': rho,
+            'reward_types': reward_types,
         }
 
     def update(self, trajectories, global_step=0):
@@ -1109,6 +1179,7 @@ class Learner:
         advantages = batch['advantages']
         vtrace_targets = batch['vtrace_targets']
         rho = batch['rho']
+        reward_types = batch['reward_types']
         adv_std = advantages.std()
         if adv_std > 1e-8:
             advantages = (advantages - advantages.mean()) / adv_std
@@ -1122,6 +1193,8 @@ class Learner:
                 all_indices.append(perm[start:start + self.config.minibatch_size])
         
         total_loss, policy_loss_sum, value_loss_sum, entropy_sum = 0.0, 0.0, 0.0, 0.0
+        dense_value_loss_sum, sparse_value_loss_sum = 0.0, 0.0
+        dense_count, sparse_count = 0, 0
         rho_sum, num_updates, skipped = 0.0, 0, 0
         grad_norm = torch.tensor(0.0)
         
@@ -1134,9 +1207,12 @@ class Learner:
             mb_vtrace_targets = vtrace_targets[mb_idx]
             mb_stage_ids = batch['stage_ids'][mb_idx]
             mb_rho = rho[mb_idx]
+            mb_reward_types = reward_types[mb_idx]
             
             try:
-                log_probs, entropy, values = self.model.evaluate_actions(mb_obs, mb_features, mb_stage_ids, mb_actions)
+                log_probs, entropy, values = self.model.evaluate_actions(
+                    mb_obs, mb_features, mb_stage_ids, mb_actions, reward_type=mb_reward_types
+                )
                 if torch.isnan(log_probs).any() or torch.isnan(values).any():
                     self.nan_count += 1
                     skipped += 1
@@ -1145,6 +1221,19 @@ class Learner:
                 value_loss = F.mse_loss(values, mb_vtrace_targets.detach())
                 entropy_loss = -entropy.mean()
                 loss = policy_loss + self.config.value_coeff * value_loss + self.config.entropy_coeff * entropy_loss
+                
+                # Track separate value losses for dense and sparse heads
+                dense_mask = mb_reward_types == 0
+                sparse_mask = mb_reward_types == 1
+                if dense_mask.any():
+                    dense_vl = F.mse_loss(values[dense_mask], mb_vtrace_targets[dense_mask]).item()
+                    dense_value_loss_sum += dense_vl
+                    dense_count += 1
+                if sparse_mask.any():
+                    sparse_vl = F.mse_loss(values[sparse_mask], mb_vtrace_targets[sparse_mask]).item()
+                    sparse_value_loss_sum += sparse_vl
+                    sparse_count += 1
+                
                 if self.si_lambda > 0:
                     si_loss = sum((self.si_omega[n] * (p - self.si_prev_params[n]).pow(2)).sum()
                                   for n, p in self.model.named_parameters() if p.requires_grad and n in self.si_omega)
@@ -1201,20 +1290,35 @@ class Learner:
                 sample_idx = torch.randperm(len(vtrace_targets))[:min(2048, len(vtrace_targets))]
                 _, _, sample_values = self.model.evaluate_actions(
                     batch['obs'][sample_idx], batch['features'][sample_idx], 
-                    batch['stage_ids'][sample_idx], batch['actions'][sample_idx]
+                    batch['stage_ids'][sample_idx], batch['actions'][sample_idx],
+                    reward_type=batch['reward_types'][sample_idx]
                 )
                 explained_var = float(1 - (vtrace_targets[sample_idx] - sample_values.float()).var() / var_y if var_y > 1e-6 else 0.0)
         else:
             explained_var = 0.0
         
-        return {
+        # Compute batch-level sample counts for logging
+        total_dense_samples = (reward_types == 0).sum().item()
+        total_sparse_samples = (reward_types == 1).sum().item()
+        
+        result = {
             'loss/total': total_loss / num_updates, 'loss/policy': policy_loss_sum / num_updates,
             'loss/value': value_loss_sum / num_updates, 'loss/entropy': entropy_sum / num_updates,
             'vtrace/rho_mean': rho_sum / num_updates, 'vtrace/rho_max': rho.max().item(),
             'vtrace/explained_variance': explained_var,
             'train/lr': self.optimizer.param_groups[0]['lr'], 'train/nan_count': self.nan_count,
-            'train/grad_norm': float(grad_norm)
+            'train/grad_norm': float(grad_norm),
+            # New: separate value head metrics
+            'value_heads/dense_samples': total_dense_samples,
+            'value_heads/sparse_samples': total_sparse_samples,
         }
+        
+        if dense_count > 0:
+            result['value_heads/dense_loss'] = dense_value_loss_sum / dense_count
+        if sparse_count > 0:
+            result['value_heads/sparse_loss'] = sparse_value_loss_sum / sparse_count
+        
+        return result
 
     def _consolidate_si(self):
         for name, param in self.model.named_parameters():
@@ -1498,7 +1602,16 @@ class IMPALATrainer:
         if self.learner.cooldown_counter > 0:
             lr_info += f"[cd:{self.learner.cooldown_counter}]"
         rho_info = f"ρ:{stats.get('vtrace/rho_mean', 1.0):.2f}/{stats.get('vtrace/rho_max', 1.0):.1f}"
+        
+        # Value head info
+        dense_loss = stats.get('value_heads/dense_loss', 0)
+        sparse_loss = stats.get('value_heads/sparse_loss', 0)
+        dense_samples = stats.get('value_heads/dense_samples', 0)
+        sparse_samples = stats.get('value_heads/sparse_samples', 0)
+        vh_info = f"VH[D:{dense_loss:.3f}({dense_samples}) S:{sparse_loss:.3f}({sparse_samples})]"
+        
         print(f"[{update_count}] {self.total_steps / 1e6:.1f}M | {sps / 1e3:.0f}k sps | {lr_info} | {rho_info} | Loss:{stats.get('loss/total', 0):.3f}")
+        print(f"  {vh_info}")
         print(f"Mastered: {fmt_range(mastered)} | Learned: {fmt_range(learned)}")
         if sample_probs:
             top_probs = sorted(sample_probs.items(), key=lambda x: -x[1])[:5]
@@ -1517,6 +1630,8 @@ class IMPALATrainer:
                     r_val = s.get('max_reward', 0)
                     frontier.append(f"S{sid}:{wr:.0%}{marker}{'(↓' + str(delta) + ')' if delta > 5 else ''} r={r_val:.0f} {lp_str}".strip())
             print(f"{' | '.join(frontier)}")
+        
+        # TensorBoard logging
         if self.writer:
             self.writer.add_scalar('train/lr', lr, self.total_steps)
             self.writer.add_scalar('train/lr_reductions_this_stage', self.learner.lr_reductions_this_stage, self.total_steps)
@@ -1524,6 +1639,19 @@ class IMPALATrainer:
             self.writer.add_scalar('vtrace/rho_max', stats.get('vtrace/rho_max', 1.0), self.total_steps)
             if self.learner.lp_history:
                 self.writer.add_scalar('train/lp_avg', np.mean(self.learner.lp_history), self.total_steps)
+            
+            # Value head metrics to TensorBoard
+            self.writer.add_scalar('value_heads/dense_samples', dense_samples, self.total_steps)
+            self.writer.add_scalar('value_heads/sparse_samples', sparse_samples, self.total_steps)
+            if 'value_heads/dense_loss' in stats:
+                self.writer.add_scalar('value_heads/dense_loss', dense_loss, self.total_steps)
+            if 'value_heads/sparse_loss' in stats:
+                self.writer.add_scalar('value_heads/sparse_loss', sparse_loss, self.total_steps)
+            # Ratio for quick overview
+            total_samples = dense_samples + sparse_samples
+            if total_samples > 0:
+                self.writer.add_scalar('value_heads/sparse_ratio', sparse_samples / total_samples, self.total_steps)
+        
         if self.learner.feature_importance_history:
             top_groups = sorted(
                 [(g, np.mean(v[-10:]) if v else 0) for g, v in self.learner.feature_importance_history.items()],
@@ -1557,7 +1685,7 @@ def main():
         'feature_dim': FEATURE_DIM,
         'd_model': 128,
         'mamba_d_state':  64,
-        'mamba_layers': 2,
+        'mamba_layers': 6,
         'encoder_hidden': [128],
         'policy_hidden': [128],
         'value_hidden': [128],
