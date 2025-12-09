@@ -1,17 +1,16 @@
 """
-GFootball Simple IPPO mit Feature Engineer
-- Korrektes Episode-Tracking (auch während laufender Episodes)
-- Dein 93-Feature Feature Engineer
-- Einfache MLP-Architektur (bewährt stabil)
-- Sauberes Monitoring
+GFootball Mamba IMPALA - Full Async with V-trace
+- Asynchrone Workers mit kontinuierlichem Rollout
+- V-trace Off-Policy Korrektur
+- Queue-basierter Learner
+- Cluster-ready (SLURM kompatibel)
 """
 
-import math
 import time
+import os
 from pathlib import Path
 from collections import deque
-from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple, Dict
 import numpy as np
 import torch
 import torch.nn as nn
@@ -21,43 +20,131 @@ import ray
 import gfootball.env as football_env
 
 
-# =============================================================================
-# FEATURE ENGINEER (deine 93 Features)
-# =============================================================================
-
-FEATURE_NAMES = [
-    'ball_x', 'ball_y', 'ball_z', 'ball_speed', 'ball_dir_x', 'ball_dir_y', 'ball_owned_team',
-    'rel_ball_x', 'rel_ball_y', 'dist_to_ball', 'angle_to_ball',
-    'dist_to_goal', 'goal_angle', 'shooting_angle', 'in_shooting_range', 'dist_to_own_goal',
-    'keeper_dist', 'keeper_angle',
-    'tm1_rel_x', 'tm1_rel_y', 'tm1_dir_x', 'tm1_dir_y',
-    'tm2_rel_x', 'tm2_rel_y', 'tm2_dir_x', 'tm2_dir_y',
-    'tm3_rel_x', 'tm3_rel_y', 'tm3_dir_x', 'tm3_dir_y',
-    'tm4_rel_x', 'tm4_rel_y', 'tm4_dir_x', 'tm4_dir_y',
-    'tm5_rel_x', 'tm5_rel_y', 'tm5_dir_x', 'tm5_dir_y',
-    'op1_rel_x', 'op1_rel_y', 'op1_dir_x', 'op1_dir_y',
-    'op2_rel_x', 'op2_rel_y', 'op2_dir_x', 'op2_dir_y',
-    'op3_rel_x', 'op3_rel_y', 'op3_dir_x', 'op3_dir_y',
-    'op4_rel_x', 'op4_rel_y', 'op4_dir_x', 'op4_dir_y',
-    'op5_rel_x', 'op5_rel_y', 'op5_dir_x', 'op5_dir_y',
-    'teammates_ahead', 'defenders_ahead', 'numerical_advantage', 'free_teammates', 'team_spread',
-    'nearest_opponent_dist', 'space_ahead', 'pressure_index', 'passing_lanes_open',
-    'offside_line_x', 'is_offside',
-    'in_attack_third', 'in_middle_third', 'in_defense_third', 'on_left_wing', 'on_right_wing',
-    'sticky_sprint', 'sticky_dribble', 'sticky_dir_x', 'sticky_dir_y',
-    'game_mode_normal', 'game_mode_kickoff', 'game_mode_goal_kick', 'game_mode_free_kick',
-    'game_mode_corner', 'game_mode_throw_in', 'game_mode_penalty', 'steps_remaining',
-    'score_diff', 'winning', 'losing', 'drawing',
-    'shooting_opportunity', 'attack_momentum', 'counter_attack_potential',
-]
-
 FEATURE_DIM = 93
-OBS_DIM = 115  # simple115v2
+OBS_DIM = 115
 
+
+# =============================================================================
+# GOLDEN MEMORY REPLAY BUFFER
+# =============================================================================
+
+class GoldenMemory:
+    """
+    Replay Buffer der die besten Rollouts behält.
+    - Priorität nach Episode Return oder Win
+    - Mixe frische + golden Rollouts für Training
+    """
+    
+    def __init__(
+        self, 
+        capacity: int = 256,
+        selection_mode: str = "top_return",  # "top_return", "wins_only", "mixed"
+        golden_ratio: float = 0.25,  # Anteil golden samples im Batch
+    ):
+        self.capacity = capacity
+        self.selection_mode = selection_mode
+        self.golden_ratio = golden_ratio
+        
+        self.buffer: List[dict] = []
+        self.returns: List[float] = []  # Für Sortierung
+        
+    def add(self, rollout: dict):
+        """Füge Rollout hinzu wenn er gut genug ist."""
+        # Berechne Return für diesen Rollout
+        episodes = rollout.get('completed_episodes', [])
+        if not episodes:
+            # Kein vollständiges Episode - nutze sum rewards
+            rollout_return = float(np.sum(rollout['rewards']))
+            won = False
+        else:
+            # Durchschnitt über completed episodes
+            rollout_return = np.mean([ep['return'] for ep in episodes])
+            won = any(ep['won'] for ep in episodes)
+        
+        # Selection logic
+        should_add = False
+        
+        if self.selection_mode == "wins_only":
+            should_add = won
+        elif self.selection_mode == "top_return":
+            if len(self.buffer) < self.capacity:
+                should_add = True
+            else:
+                # Nur hinzufügen wenn besser als schlechtester
+                min_return = min(self.returns) if self.returns else float('-inf')
+                should_add = rollout_return > min_return
+        elif self.selection_mode == "mixed":
+            # 50% Chance oder wenn Win
+            should_add = won or (np.random.random() < 0.5 and len(self.buffer) < self.capacity)
+        
+        if should_add:
+            if len(self.buffer) >= self.capacity:
+                # Entferne schlechtesten
+                min_idx = np.argmin(self.returns)
+                self.buffer.pop(min_idx)
+                self.returns.pop(min_idx)
+            
+            self.buffer.append(rollout.copy())
+            self.returns.append(rollout_return)
+    
+    def sample(self, n: int, prioritized: bool = True) -> List[dict]:
+        """Sample n Rollouts aus dem Buffer."""
+        if len(self.buffer) == 0:
+            return []
+        
+        n = min(n, len(self.buffer))
+        
+        if prioritized:
+            # Höhere Returns = höhere Wahrscheinlichkeit
+            returns_arr = np.array(self.returns)
+            # Shift to positive
+            shifted = returns_arr - returns_arr.min() + 1.0
+            probs = shifted / shifted.sum()
+            indices = np.random.choice(len(self.buffer), size=n, replace=False, p=probs)
+        else:
+            indices = np.random.choice(len(self.buffer), size=n, replace=False)
+        
+        return [self.buffer[i] for i in indices]
+    
+    def get_golden_batch(self, fresh_rollouts: List[dict], batch_size: int) -> List[dict]:
+        """
+        Mixe frische Rollouts mit Golden Memory.
+        Returns batch_size Rollouts.
+        """
+        n_golden = int(batch_size * self.golden_ratio)
+        n_fresh = batch_size - n_golden
+        
+        # Fresh rollouts
+        if len(fresh_rollouts) >= n_fresh:
+            fresh_batch = fresh_rollouts[:n_fresh]
+        else:
+            fresh_batch = fresh_rollouts
+            n_golden = batch_size - len(fresh_batch)
+        
+        # Golden samples
+        golden_batch = self.sample(n_golden) if n_golden > 0 else []
+        
+        return fresh_batch + golden_batch
+    
+    def stats(self) -> dict:
+        if not self.returns:
+            return {'size': 0, 'mean_return': 0, 'max_return': 0, 'min_return': 0}
+        return {
+            'size': len(self.buffer),
+            'mean_return': np.mean(self.returns),
+            'max_return': np.max(self.returns),
+            'min_return': np.min(self.returns),
+        }
+    
+    def __len__(self):
+        return len(self.buffer)
+
+
+# =============================================================================
+# FEATURE ENGINEER
+# =============================================================================
 
 class FeatureEngineer:
-    """Dein 93-Feature Feature Engineer."""
-    
     GOAL_POS = np.array([1.0, 0.0], dtype=np.float32)
     OWN_GOAL_POS = np.array([-1.0, 0.0], dtype=np.float32)
     GOAL_TOP = np.array([1.0, 0.044], dtype=np.float32)
@@ -65,7 +152,6 @@ class FeatureEngineer:
 
     @staticmethod
     def extract_features(obs: np.ndarray) -> np.ndarray:
-        """Extract 93 engineered features from simple115v2 observation."""
         squeeze_output = False
         if obs.ndim == 1:
             obs = obs.reshape(1, -1)
@@ -75,7 +161,6 @@ class FeatureEngineer:
         obs115 = obs[:, :115] if obs.shape[1] >= 115 else np.pad(obs, ((0, 0), (0, 115 - obs.shape[1])), mode='constant')
         feat = np.zeros((B, FEATURE_DIM), dtype=np.float32)
         
-        # Parse observation
         left_pos = obs115[:, 0:22].reshape(B, 11, 2)
         left_dir = obs115[:, 22:44].reshape(B, 11, 2)
         right_pos = obs115[:, 44:66].reshape(B, 11, 2)
@@ -94,7 +179,6 @@ class FeatureEngineer:
         active_pos = left_pos[batch_idx, active_idx]
         ball_speed = np.linalg.norm(ball_dir[:, :2], axis=1)
         
-        # Ball state (0-6)
         feat[:, 0] = ball_pos[:, 0]
         feat[:, 1] = ball_pos[:, 1]
         feat[:, 2] = np.clip(ball_z[:, 0], 0, 1)
@@ -103,7 +187,6 @@ class FeatureEngineer:
         feat[:, 5] = ball_dir[:, 1]
         feat[:, 6] = ball_owned_team / 2.0
         
-        # Relative ball (7-10)
         rel_ball = ball_pos - active_pos
         dist_to_ball = np.linalg.norm(rel_ball, axis=1)
         angle_to_ball = np.arctan2(rel_ball[:, 1], rel_ball[:, 0])
@@ -112,7 +195,6 @@ class FeatureEngineer:
         feat[:, 9] = np.clip(dist_to_ball, 0, 2)
         feat[:, 10] = angle_to_ball / np.pi
         
-        # Goal geometry (11-15)
         goal_vec = FeatureEngineer.GOAL_POS - ball_pos
         dist_to_goal = np.linalg.norm(goal_vec, axis=1)
         goal_angle = np.abs(np.arctan2(goal_vec[:, 1], goal_vec[:, 0]))
@@ -126,7 +208,6 @@ class FeatureEngineer:
         feat[:, 14] = (dist_to_goal < 0.35).astype(np.float32)
         feat[:, 15] = np.clip(dist_to_own_goal, 0, 2)
         
-        # Keeper (16-17)
         right_x = right_pos[:, :, 0]
         keeper_idx = np.argmax(right_x, axis=1)
         keeper_pos = right_pos[batch_idx, keeper_idx]
@@ -137,7 +218,6 @@ class FeatureEngineer:
         feat[:, 16] = np.where(keeper_valid, np.clip(keeper_dist, 0, 2), 1.0)
         feat[:, 17] = np.where(keeper_valid, keeper_angle / np.pi, 0.0)
         
-        # Closest teammates (18-37)
         left_active = np.abs(left_pos[:, :, 0]) > 0.01
         right_active = np.abs(right_pos[:, :, 0]) > 0.01
         tm_rel = left_pos - active_pos[:, None, :]
@@ -155,7 +235,6 @@ class FeatureEngineer:
             feat[:, 20+i*4] = np.where(valid, dirs[:, 0], 0)
             feat[:, 21+i*4] = np.where(valid, dirs[:, 1], 0)
         
-        # Closest opponents (38-57)
         op_rel = right_pos - active_pos[:, None, :]
         op_dist = np.linalg.norm(op_rel, axis=2)
         op_dist = np.where(right_active, op_dist, 999.0)
@@ -170,7 +249,6 @@ class FeatureEngineer:
             feat[:, 40+i*4] = np.where(valid, dirs[:, 0], 0)
             feat[:, 41+i*4] = np.where(valid, dirs[:, 1], 0)
         
-        # Team structure (58-62)
         ball_x = ball_pos[:, 0]
         left_x = left_pos[:, :, 0]
         teammates_ahead = np.sum((left_x > ball_x[:, None]) & left_active, axis=1) / 11.0
@@ -189,7 +267,6 @@ class FeatureEngineer:
         feat[:, 61] = free_teammates
         feat[:, 62] = np.clip(team_spread, 0, 0.5)
         
-        # Pressure/space (63-66)
         opp_dist_to_active = np.linalg.norm(right_pos - active_pos[:, None, :], axis=2)
         opp_dist_to_active = np.where(right_active, opp_dist_to_active, 10.0)
         feat[:, 63] = np.clip(np.min(opp_dist_to_active, axis=1), 0, 1)
@@ -201,14 +278,12 @@ class FeatureEngineer:
         tm_in_range = (tm_dist < 0.3) & (tm_dist > 0.05)
         feat[:, 66] = np.clip(np.sum(tm_in_range & free_mask, axis=1) / 5.0, 0, 1)
         
-        # Offside (67-68)
         sorted_right_x = np.sort(right_x, axis=1)
         offside_line = np.maximum(ball_x, sorted_right_x[:, 1])
         active_x = left_pos[batch_idx, active_idx, 0]
         feat[:, 67] = offside_line
         feat[:, 68] = ((active_x > offside_line) & (ball_owned_team == 0)).astype(np.float32)
         
-        # Zones (69-73)
         feat[:, 69] = (ball_x > 0.33).astype(np.float32)
         feat[:, 70] = ((ball_x >= -0.33) & (ball_x <= 0.33)).astype(np.float32)
         feat[:, 71] = (ball_x < -0.33).astype(np.float32)
@@ -216,27 +291,19 @@ class FeatureEngineer:
         feat[:, 72] = (ball_y > 0.2).astype(np.float32)
         feat[:, 73] = (ball_y < -0.2).astype(np.float32)
         
-        # Sticky actions (74-77)
         sticky_dirs = sticky[:, :8]
         sticky_dir_idx = np.argmax(sticky_dirs, axis=1)
         sticky_dir_active = np.any(sticky_dirs > 0, axis=1)
         sticky_angle = sticky_dir_idx * (2 * np.pi / 8)
-        feat[:, 74] = sticky[:, 8]  # sprint
-        feat[:, 75] = sticky[:, 9]  # dribble
+        feat[:, 74] = sticky[:, 8]
+        feat[:, 75] = sticky[:, 9]
         feat[:, 76] = np.where(sticky_dir_active, np.cos(sticky_angle), 0)
         feat[:, 77] = np.where(sticky_dir_active, np.sin(sticky_angle), 0)
         
-        # Game state (78-85)
         feat[:, 78:85] = game_mode
-        feat[:, 85] = 0.5  # steps_remaining placeholder
+        feat[:, 85] = 0.5
+        feat[:, 86:90] = [0.0, 0.0, 0.0, 1.0]
         
-        # Score context (86-89)
-        feat[:, 86] = 0.0  # score_diff
-        feat[:, 87] = 0.0  # winning
-        feat[:, 88] = 0.0  # losing
-        feat[:, 89] = 1.0  # drawing
-        
-        # Composite features (90-92)
         feat[:, 90] = shooting_angle * np.where(keeper_valid, np.clip(keeper_dist, 0, 1), 1.0)
         feat[:, 91] = np.clip(ball_dir[:, 0] * ball_speed, -1, 1)
         feat[:, 92] = np.clip(feat[:, 64], 0, 1) * 0.4 + np.clip(feat[:, 91], 0, 1) * 0.3 + np.clip(numerical_adv / 5.0 + 0.5, 0, 1) * 0.3
@@ -247,130 +314,268 @@ class FeatureEngineer:
 
 
 # =============================================================================
-# NETWORK
+# MAMBA BLOCK
 # =============================================================================
 
-def orthogonal_init(layer, gain=1.0):
-    """Orthogonal initialization - critical for RL stability."""
-    if isinstance(layer, nn.Linear):
-        nn.init.orthogonal_(layer.weight, gain=gain)
-        if layer.bias is not None:
-            nn.init.zeros_(layer.bias)
-
-
-class SimplePPONet(nn.Module):
-    """Simple MLP for PPO - proven architecture."""
-    
-    def __init__(self, obs_dim: int, feature_dim: int, num_actions: int = 19, hidden: int = 256):
+class MambaBlock(nn.Module):
+    def __init__(self, d_model: int, d_state: int = 16, dropout: float = 0.0):
         super().__init__()
-        input_dim = obs_dim + feature_dim  # 115 + 93 = 208
+        self.d_model = d_model
+        self.d_state = d_state
         
-        # Shared encoder
-        self.encoder = nn.Sequential(
-            nn.Linear(input_dim, hidden),
-            nn.ReLU(),
-            nn.Linear(hidden, hidden),
-            nn.ReLU(),
-        )
+        self.norm = nn.LayerNorm(d_model)
+        self.in_proj = nn.Linear(d_model, d_model * 2, bias=False)
+        self.dt_proj = nn.Linear(d_model, d_model, bias=True)
+        self.A_log_diag = nn.Parameter(torch.log(torch.linspace(1.0, d_state, d_state)))
+        self.B_proj = nn.Linear(d_model, d_state, bias=False)
+        self.C_proj = nn.Linear(d_model, d_state, bias=False)
+        self.D = nn.Parameter(torch.ones(d_model))
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.dropout = nn.Dropout(dropout)
         
-        # Policy head
-        self.policy = nn.Sequential(
-            nn.Linear(hidden, hidden // 2),
-            nn.ReLU(),
-            nn.Linear(hidden // 2, num_actions),
-        )
+        self._init_weights()
+    
+    def _init_weights(self):
+        nn.init.xavier_uniform_(self.in_proj.weight, gain=0.5)
+        nn.init.xavier_uniform_(self.B_proj.weight, gain=0.5)
+        nn.init.xavier_uniform_(self.C_proj.weight, gain=0.5)
+        nn.init.xavier_uniform_(self.out_proj.weight, gain=0.5)
+        nn.init.zeros_(self.dt_proj.bias)
+        nn.init.normal_(self.dt_proj.weight, std=0.01)
+    
+    def forward(self, x: torch.Tensor, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        B, L, D = x.shape
         
-        # Value head
-        self.value = nn.Sequential(
-            nn.Linear(hidden, hidden // 2),
-            nn.ReLU(),
-            nn.Linear(hidden // 2, 1),
-        )
+        x_norm = self.norm(x)
+        xz = self.in_proj(x_norm)
+        x_in, z = xz.chunk(2, dim=-1)
         
-        # Apply orthogonal init
-        self.apply(lambda m: orthogonal_init(m, gain=np.sqrt(2)))
-        orthogonal_init(self.policy[-1], gain=0.01)  # Small init for policy
-        orthogonal_init(self.value[-1], gain=1.0)
+        dt = F.softplus(self.dt_proj(x_in))
+        B_t = self.B_proj(x_in)
+        C_t = self.C_proj(x_in)
         
-    def forward(self, obs: torch.Tensor, features: torch.Tensor):
+        A_diag = -torch.exp(self.A_log_diag)
+        outputs = []
+        
+        for t in range(L):
+            dA = torch.exp(dt[:, t, :].unsqueeze(-1) * A_diag.unsqueeze(0).unsqueeze(0))
+            dB = dt[:, t, :].unsqueeze(-1) * B_t[:, t, :].unsqueeze(1)
+            h = h * dA + x_in[:, t, :].unsqueeze(-1) * dB
+            y_t = (h * C_t[:, t, :].unsqueeze(1)).sum(dim=-1)
+            outputs.append(y_t)
+        
+        y = torch.stack(outputs, dim=1)
+        out = y * F.silu(z) + x_in * self.D
+        out = x + self.dropout(self.out_proj(out))
+        
+        return out, h
+
+
+# =============================================================================
+# MAMBA IMPALA NETWORK
+# =============================================================================
+
+class MambaIMPALANet(nn.Module):
+    def __init__(
+        self,
+        obs_dim: int,
+        feature_dim: int,
+        num_actions: int = 19,
+        d_model: int = 128,
+        d_state: int = 16,
+        num_layers: int = 2,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.d_state = d_state
+        self.num_layers = num_layers
+        self.num_actions = num_actions
+        
+        input_dim = obs_dim + feature_dim
+        
+        self.input_proj = nn.Linear(input_dim, d_model)
+        self.mamba_layers = nn.ModuleList([
+            MambaBlock(d_model, d_state, dropout) 
+            for _ in range(num_layers)
+        ])
+        self.final_norm = nn.LayerNorm(d_model)
+        self.policy_head = nn.Linear(d_model, num_actions)
+        self.value_head = nn.Linear(d_model, 1)
+        
+        self._init_weights()
+    
+    def _init_weights(self):
+        nn.init.orthogonal_(self.input_proj.weight, gain=np.sqrt(2))
+        nn.init.zeros_(self.input_proj.bias)
+        nn.init.orthogonal_(self.policy_head.weight, gain=0.01)
+        nn.init.zeros_(self.policy_head.bias)
+        nn.init.orthogonal_(self.value_head.weight, gain=1.0)
+        nn.init.zeros_(self.value_head.bias)
+    
+    def get_initial_hidden(self, batch_size: int, device: torch.device) -> List[torch.Tensor]:
+        return [
+            torch.zeros(batch_size, self.d_model, self.d_state, device=device)
+            for _ in range(self.num_layers)
+        ]
+    
+    def forward_sequence(
+        self,
+        obs: torch.Tensor,
+        features: torch.Tensor,
+        hidden: Optional[List[torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor]]:
+        """
+        Forward über Sequenz.
+        obs: (B, L, obs_dim)
+        features: (B, L, feature_dim)
+        Returns: logits (B, L, A), values (B, L), new_hidden
+        """
+        B, L, _ = obs.shape
+        device = obs.device
+        
+        if hidden is None:
+            hidden = self.get_initial_hidden(B, device)
+        
         x = torch.cat([obs, features], dim=-1)
-        h = self.encoder(x)
-        logits = self.policy(h)
-        value = self.value(h).squeeze(-1)
-        return logits, value
+        x = self.input_proj(x)
+        
+        new_hidden = []
+        for i, layer in enumerate(self.mamba_layers):
+            x, h_new = layer(x, hidden[i])
+            new_hidden.append(h_new)
+        
+        x = self.final_norm(x)
+        logits = self.policy_head(x)
+        values = self.value_head(x).squeeze(-1)
+        
+        return logits, values, new_hidden
     
-    def get_action(self, obs: torch.Tensor, features: torch.Tensor, deterministic: bool = False):
-        logits, value = self.forward(obs, features)
-        dist = Categorical(logits=logits)
-        if deterministic:
-            action = logits.argmax(dim=-1)
+    def forward(
+        self,
+        obs: torch.Tensor,
+        features: torch.Tensor,
+        hidden: Optional[List[torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, List[torch.Tensor]]:
+        """Single step forward."""
+        if obs.dim() == 1:
+            obs = obs.unsqueeze(0).unsqueeze(0)
+            features = features.unsqueeze(0).unsqueeze(0)
+            squeeze = True
+        elif obs.dim() == 2:
+            obs = obs.unsqueeze(1)
+            features = features.unsqueeze(1)
+            squeeze = True
         else:
-            action = dist.sample()
-        log_prob = dist.log_prob(action)
-        return action, log_prob, value
+            squeeze = False
+        
+        logits, values, new_hidden = self.forward_sequence(obs, features, hidden)
+        
+        if squeeze:
+            logits = logits.squeeze(1)
+            values = values.squeeze(1)
+        
+        return logits, values, new_hidden
     
-    def evaluate(self, obs: torch.Tensor, features: torch.Tensor, actions: torch.Tensor):
-        logits, value = self.forward(obs, features)
+    def get_action(
+        self,
+        obs: torch.Tensor,
+        features: torch.Tensor,
+        hidden: Optional[List[torch.Tensor]] = None,
+        deterministic: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[torch.Tensor]]:
+        logits, value, new_hidden = self.forward(obs, features, hidden)
         dist = Categorical(logits=logits)
-        log_prob = dist.log_prob(actions)
-        entropy = dist.entropy()
-        return log_prob, entropy, value
+        action = logits.argmax(dim=-1) if deterministic else dist.sample()
+        log_prob = dist.log_prob(action)
+        return action, log_prob, value, new_hidden
 
 
 # =============================================================================
-# ROLLOUT STORAGE
+# V-TRACE (Sequential - korrekte Implementierung)
 # =============================================================================
 
-@dataclass
-class RolloutBuffer:
-    """Storage for rollout data."""
-    obs: List[np.ndarray]
-    features: List[np.ndarray]
-    actions: List[int]
-    rewards: List[float]
-    dones: List[bool]
-    log_probs: List[float]
-    values: List[float]
+def compute_vtrace(
+    behavior_log_probs: torch.Tensor,  # (B, T)
+    target_log_probs: torch.Tensor,    # (B, T)
+    actions: torch.Tensor,             # (B, T)
+    rewards: torch.Tensor,             # (B, T)
+    values: torch.Tensor,              # (B, T)
+    bootstrap_values: torch.Tensor,    # (B,)
+    dones: torch.Tensor,               # (B, T)
+    gamma: float = 0.99,
+    rho_bar: float = 1.0,
+    c_bar: float = 1.0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Compute V-trace targets and advantages.
     
-    def __init__(self):
-        self.clear()
+    V-trace korrigiert für Off-Policy Daten durch Importance Sampling.
+    Ref: Espeholt et al. "IMPALA" (2018)
     
-    def clear(self):
-        self.obs = []
-        self.features = []
-        self.actions = []
-        self.rewards = []
-        self.dones = []
-        self.log_probs = []
-        self.values = []
+    Returns:
+        vs: V-trace value targets (B, T)
+        advantages: Policy gradient advantages (B, T)  
+        rhos: Clipped importance weights (B, T)
+    """
+    B, T = rewards.shape
+    device = rewards.device
     
-    def add(self, obs, features, action, reward, done, log_prob, value):
-        self.obs.append(obs)
-        self.features.append(features)
-        self.actions.append(action)
-        self.rewards.append(reward)
-        self.dones.append(done)
-        self.log_probs.append(log_prob)
-        self.values.append(value)
+    # Importance sampling ratios: π(a|s) / μ(a|s)
+    log_rhos = (target_log_probs - behavior_log_probs).clamp(-20, 20)
+    rhos = torch.exp(log_rhos)
     
-    def __len__(self):
-        return len(self.obs)
+    # Clip importance weights
+    clipped_rhos = torch.clamp(rhos, max=rho_bar)
+    cs = torch.clamp(rhos, max=c_bar)
+    
+    not_done = 1.0 - dones
+    
+    # V(s_{t+1})
+    values_t_plus_1 = torch.cat([values[:, 1:], bootstrap_values.unsqueeze(1)], dim=1)
+    
+    # TD errors: δ_t = ρ_t * (r_t + γ * V(s_{t+1}) - V(s_t))
+    deltas = clipped_rhos * (rewards + gamma * values_t_plus_1 * not_done - values)
+    
+    # Backward accumulation: vs - V(s) = Σ (γc)^k * δ_{t+k}
+    vs_minus_v = torch.zeros(B, T, device=device)
+    acc = torch.zeros(B, device=device)
+    
+    for t in reversed(range(T)):
+        acc = deltas[:, t] + gamma * cs[:, t] * acc * not_done[:, t]
+        vs_minus_v[:, t] = acc
+    
+    vs = values + vs_minus_v
+    
+    # Policy gradient advantages
+    vs_t_plus_1 = torch.cat([vs[:, 1:], bootstrap_values.unsqueeze(1)], dim=1)
+    advantages = clipped_rhos * (rewards + gamma * vs_t_plus_1 * not_done - values)
+    
+    return vs, advantages, clipped_rhos
 
 
 # =============================================================================
-# WORKER
+# ASYNC WORKER
 # =============================================================================
 
 @ray.remote
-class RolloutWorker:
-    """Collects rollouts from environment."""
+class AsyncWorker:
+    """Asynchroner Worker der kontinuierlich Rollouts sammelt."""
     
-    def __init__(self, worker_id: int, num_agents: int = 1):
+    def __init__(
+        self, 
+        worker_id: int, 
+        num_agents: int = 1, 
+        d_model: int = 128,
+        d_state: int = 16, 
+        num_layers: int = 2,
+        rollout_length: int = 256,
+    ):
         self.worker_id = worker_id
         self.num_agents = num_agents
+        self.rollout_length = rollout_length
         self.feature_engineer = FeatureEngineer()
         
-        # Create environment
         self.env = football_env.create_environment(
             env_name="11_vs_11_easy_stochastic",
             representation="simple115v2",
@@ -382,31 +587,33 @@ class RolloutWorker:
             write_video=False,
         )
         
-        # Model (will be set via set_weights)
         self.device = torch.device('cpu')
-        self.model = SimplePPONet(OBS_DIM, FEATURE_DIM).to(self.device)
+        self.model = MambaIMPALANet(
+            OBS_DIM, FEATURE_DIM,
+            d_model=d_model,
+            d_state=d_state,
+            num_layers=num_layers,
+        ).to(self.device)
         self.model.eval()
         
-        # Episode tracking
         self.episode_return = 0.0
         self.episode_steps = 0
         self.current_obs = None
         self.current_features = None
+        self.hidden_state = None
         self._reset()
     
     def set_weights(self, weights: dict):
-        """Update model weights."""
-        self.model.load_state_dict({k: torch.from_numpy(v) for k, v in weights.items()})
+        self.model.load_state_dict({k: torch.from_numpy(v.copy()) for k, v in weights.items()})
     
     def _reset(self):
-        """Reset environment and episode tracking."""
         raw_obs = self.env.reset()
         self._update_obs(raw_obs)
         self.episode_return = 0.0
         self.episode_steps = 0
+        self.hidden_state = self.model.get_initial_hidden(1, self.device)
     
     def _update_obs(self, raw_obs):
-        """Process raw observation."""
         if isinstance(raw_obs, list):
             raw_obs = np.array(raw_obs)
         if raw_obs.ndim == 1:
@@ -414,52 +621,52 @@ class RolloutWorker:
         self.current_obs = raw_obs[0][:OBS_DIM].astype(np.float32)
         self.current_features = self.feature_engineer.extract_features(self.current_obs)
     
-    def collect_rollout(self, num_steps: int = 256) -> dict:
-        """Collect rollout data."""
-        buffer = RolloutBuffer()
+    def collect_rollout(self) -> dict:
+        """Sammle einen Rollout mit behavior policy log probs."""
+        # Reset hidden state am Anfang jedes Rollouts für Konsistenz
+        self.hidden_state = self.model.get_initial_hidden(1, self.device)
         
-        # Tracking für diese Rollout
-        step_rewards = []  # Alle step rewards
-        completed_episodes = []  # (return, won, length)
+        obs_list = []
+        features_list = []
+        actions_list = []
+        rewards_list = []
+        dones_list = []
+        behavior_log_probs_list = []  # Log probs von behavior policy (Worker)
         
-        for _ in range(num_steps):
-            # Get action
+        step_rewards = []
+        completed_episodes = []
+        
+        for _ in range(self.rollout_length):
             obs_t = torch.from_numpy(self.current_obs).float().unsqueeze(0)
             feat_t = torch.from_numpy(self.current_features).float().unsqueeze(0)
             
             with torch.no_grad():
-                action, log_prob, value = self.model.get_action(obs_t, feat_t)
+                action, log_prob, _, new_hidden = self.model.get_action(
+                    obs_t, feat_t, self.hidden_state
+                )
             
+            self.hidden_state = new_hidden
             action_int = action.item()
             
-            # Step environment
+            obs_list.append(self.current_obs.copy())
+            features_list.append(self.current_features.copy())
+            actions_list.append(action_int)
+            behavior_log_probs_list.append(log_prob.item())
+            
             env_action = action_int if self.num_agents == 1 else [action_int]
             raw_obs, reward, done, info = self.env.step(env_action)
             
-            # Process reward
             step_reward = float(reward) if np.isscalar(reward) else float(reward[0]) if len(reward) > 0 else 0.0
             step_rewards.append(step_reward)
+            rewards_list.append(step_reward)
             
             self.episode_return += step_reward
             self.episode_steps += 1
             
-            # Check episode end
             episode_done = bool(done) or self.episode_steps >= 3000
+            dones_list.append(1.0 if episode_done else 0.0)
             
-            # Store transition
-            buffer.add(
-                obs=self.current_obs.copy(),
-                features=self.current_features.copy(),
-                action=action_int,
-                reward=step_reward,
-                done=episode_done,
-                log_prob=log_prob.item(),
-                value=value.item(),
-            )
-            
-            # Handle episode end
             if episode_done:
-                # Determine win
                 if isinstance(info, dict) and "score" in info:
                     won = info["score"][0] > info["score"][1]
                 else:
@@ -474,26 +681,23 @@ class RolloutWorker:
             else:
                 self._update_obs(raw_obs)
         
-        # Get bootstrap value for GAE
+        # Bootstrap value für letzten State
         obs_t = torch.from_numpy(self.current_obs).float().unsqueeze(0)
         feat_t = torch.from_numpy(self.current_features).float().unsqueeze(0)
         with torch.no_grad():
-            _, bootstrap_value = self.model.forward(obs_t, feat_t)
+            _, bootstrap_value, _ = self.model.forward(obs_t, feat_t, self.hidden_state)
         
         return {
-            'obs': np.array(buffer.obs, dtype=np.float32),
-            'features': np.array(buffer.features, dtype=np.float32),
-            'actions': np.array(buffer.actions, dtype=np.int64),
-            'rewards': np.array(buffer.rewards, dtype=np.float32),
-            'dones': np.array(buffer.dones, dtype=np.float32),
-            'log_probs': np.array(buffer.log_probs, dtype=np.float32),
-            'values': np.array(buffer.values, dtype=np.float32),
+            'obs': np.array(obs_list, dtype=np.float32),
+            'features': np.array(features_list, dtype=np.float32),
+            'actions': np.array(actions_list, dtype=np.int64),
+            'rewards': np.array(rewards_list, dtype=np.float32),
+            'dones': np.array(dones_list, dtype=np.float32),
+            'behavior_log_probs': np.array(behavior_log_probs_list, dtype=np.float32),
             'bootstrap_value': bootstrap_value.item(),
-            # Episode stats
             'completed_episodes': completed_episodes,
             'step_rewards': step_rewards,
-            'running_episode_return': self.episode_return,  # Laufende Episode
-            'running_episode_steps': self.episode_steps,
+            'worker_id': self.worker_id,
         }
     
     def close(self):
@@ -501,55 +705,88 @@ class RolloutWorker:
 
 
 # =============================================================================
-# TRAINER
+# IMPALA LEARNER
 # =============================================================================
 
-class PPOTrainer:
-    """Simple PPO Trainer with proper monitoring."""
+class IMPALALearner:
+    """
+    IMPALA Learner mit V-trace.
+    - Asynchrone Weight Updates
+    - Off-Policy Korrektur via V-trace
+    - Batch Processing von mehreren Rollouts
+    """
     
     def __init__(
         self,
-        num_workers: int = 16,
+        num_workers: int = 24,
         num_agents: int = 1,
         rollout_length: int = 256,
+        batch_size: int = 8,  # Rollouts pro Update
         lr: float = 3e-4,
         gamma: float = 0.99,
-        gae_lambda: float = 0.95,
-        clip_eps: float = 0.2,
+        rho_bar: float = 1.0,
+        c_bar: float = 1.0,
         value_coeff: float = 0.5,
         entropy_coeff: float = 0.01,
-        max_grad_norm: float = 0.5,
-        num_epochs: int = 4,
-        minibatch_size: int = 512,
+        max_grad_norm: float = 40.0,
+        optimizer: str = "adam",  # "adam", "adamw", "rmsprop"
+        weight_decay: float = 0.0,
+        # Golden Memory
+        use_golden_memory: bool = True,
+        golden_capacity: int = 256,
+        golden_ratio: float = 0.25,  # 25% des Batches aus Golden Memory
+        golden_mode: str = "top_return",  # "top_return", "wins_only", "mixed"
         device: str = "cuda",
-        checkpoint_dir: str = "./checkpoints_ippo_v2",
+        checkpoint_dir: str = "./checkpoints_impala",
+        resume_from: str = None,  # Path to checkpoint to resume from
+        d_model: int = 128,
+        d_state: int = 16,
+        num_layers: int = 2,
     ):
         self.num_workers = num_workers
-        self.num_agents = num_agents
         self.rollout_length = rollout_length
+        self.batch_size = batch_size
         self.lr = lr
         self.gamma = gamma
-        self.gae_lambda = gae_lambda
-        self.clip_eps = clip_eps
+        self.rho_bar = rho_bar
+        self.c_bar = c_bar
         self.value_coeff = value_coeff
         self.entropy_coeff = entropy_coeff
         self.max_grad_norm = max_grad_norm
-        self.num_epochs = num_epochs
-        self.minibatch_size = minibatch_size
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(exist_ok=True)
         
-        # Device
+        self.d_model = d_model
+        self.d_state = d_state
+        self.num_layers = num_layers
+        
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
         
-        # Model
-        self.model = SimplePPONet(OBS_DIM, FEATURE_DIM).to(self.device)
-        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=lr, eps=1e-5)
+        # Learner Model
+        self.model = MambaIMPALANet(
+            OBS_DIM, FEATURE_DIM,
+            d_model=d_model,
+            d_state=d_state,
+            num_layers=num_layers,
+        ).to(self.device)
         
-        # Workers
+        self.optimizer_name = optimizer
+        
+        self.optimizer = self._create_optimizer(optimizer, lr, weight_decay)
+        
+        # Ray init
         ray.init(ignore_reinit_error=True)
+        
+        # Async Workers
         self.workers = [
-            RolloutWorker.remote(worker_id=i, num_agents=num_agents)
+            AsyncWorker.remote(
+                worker_id=i,
+                num_agents=num_agents,
+                d_model=d_model,
+                d_state=d_state,
+                num_layers=num_layers,
+                rollout_length=rollout_length,
+            )
             for i in range(num_workers)
         ]
         
@@ -558,221 +795,366 @@ class PPOTrainer:
         self.update_count = 0
         self.start_time = None
         
-        # Episode tracking mit Ringbuffer
         self.episode_returns = deque(maxlen=100)
         self.episode_wins = deque(maxlen=100)
         self.episode_lengths = deque(maxlen=100)
-        self.recent_rewards = deque(maxlen=1000)  # Step rewards
+        self.recent_rewards = deque(maxlen=1000)
         
-        print(f"PPO Trainer initialized")
+        # Async tracking
+        self.pending_rollouts: Dict[ray.ObjectRef, AsyncWorker] = {}
+        self.rollout_queue: List[dict] = []
+        
+        # Golden Memory
+        self.use_golden_memory = use_golden_memory
+        self.golden_memory = GoldenMemory(
+            capacity=golden_capacity,
+            selection_mode=golden_mode,
+            golden_ratio=golden_ratio,
+        ) if use_golden_memory else None
+        
+        print(f"Mamba IMPALA Learner")
         print(f"  Device: {self.device}")
         print(f"  Workers: {num_workers}")
-        print(f"  Agents: {num_agents}")
+        print(f"  Rollout: {rollout_length} steps")
+        print(f"  Batch size: {batch_size} rollouts")
+        print(f"  Optimizer: {optimizer} (lr={lr}, wd={weight_decay})")
+        print(f"  V-trace: ρ̄={rho_bar}, c̄={c_bar}")
+        print(f"  Mamba: d_model={d_model}, d_state={d_state}, layers={num_layers}")
+        if use_golden_memory:
+            print(f"  Golden Memory: capacity={golden_capacity}, ratio={golden_ratio}, mode={golden_mode}")
         print(f"  Params: {sum(p.numel() for p in self.model.parameters()):,}")
+        
+        # Load checkpoint if resuming
+        if resume_from is not None:
+            self.load_checkpoint(resume_from)
+    
+    def _create_optimizer(self, optimizer: str, lr: float, weight_decay: float):
+        """Create optimizer based on config."""
+        params = self.model.parameters()
+        
+        if optimizer == "adam":
+            return torch.optim.Adam(params, lr=lr, eps=1e-5, weight_decay=weight_decay)
+        elif optimizer == "adamw":
+            return torch.optim.AdamW(params, lr=lr, eps=1e-5, weight_decay=weight_decay or 0.01)
+        elif optimizer == "rmsprop":
+            return torch.optim.RMSprop(params, lr=lr, eps=1e-5, alpha=0.99, weight_decay=weight_decay)
+        else:
+            raise ValueError(f"Unknown optimizer: {optimizer}")
     
     def _get_weights(self) -> dict:
         return {k: v.cpu().numpy() for k, v in self.model.state_dict().items()}
     
-    def _sync_weights(self):
+    def _update_worker_weights(self, worker):
+        """Update einzelnen Worker async."""
+        weights = self._get_weights()
+        worker.set_weights.remote(weights)
+    
+    def _broadcast_weights(self):
+        """Broadcast weights zu allen Workern."""
         weights = self._get_weights()
         ray.get([w.set_weights.remote(weights) for w in self.workers])
     
-    def _compute_gae(self, rewards, values, dones, bootstrap_value):
-        """Compute GAE advantages."""
-        T = len(rewards)
-        advantages = np.zeros(T, dtype=np.float32)
-        returns = np.zeros(T, dtype=np.float32)
-        
-        last_gae = 0.0
-        last_value = bootstrap_value
-        
-        for t in reversed(range(T)):
-            if dones[t]:
-                delta = rewards[t] - values[t]
-                last_gae = delta
-            else:
-                delta = rewards[t] + self.gamma * last_value - values[t]
-                last_gae = delta + self.gamma * self.gae_lambda * last_gae
-            
-            advantages[t] = last_gae
-            returns[t] = advantages[t] + values[t]
-            last_value = values[t]
-        
-        return advantages, returns
+    def _compute_target_log_probs(
+        self,
+        obs: torch.Tensor,
+        features: torch.Tensor,
+        actions: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Berechne log probs und values mit target policy (Learner).
+        """
+        logits, values, _ = self.model.forward_sequence(obs, features, hidden=None)
+        dist = Categorical(logits=logits)
+        log_probs = dist.log_prob(actions)
+        entropy = dist.entropy()
+        return log_probs, values, entropy
     
-    def _update(self, rollouts: list) -> dict:
-        """PPO update step."""
-        # Aggregate rollouts
-        all_obs, all_features, all_actions = [], [], []
-        all_advantages, all_returns, all_old_log_probs = [], [], []
+    def _update(self, rollouts: List[dict]) -> dict:
+        """
+        IMPALA Update mit V-trace.
+        """
+        B = len(rollouts)
+        L = self.rollout_length
         
-        for rollout in rollouts:
-            advantages, returns = self._compute_gae(
-                rollout['rewards'],
-                rollout['values'],
-                rollout['dones'],
-                rollout['bootstrap_value'],
+        # Stack alle Rollouts
+        obs_batch = np.stack([r['obs'] for r in rollouts])
+        feat_batch = np.stack([r['features'] for r in rollouts])
+        actions_batch = np.stack([r['actions'] for r in rollouts])
+        rewards_batch = np.stack([r['rewards'] for r in rollouts])
+        dones_batch = np.stack([r['dones'] for r in rollouts])
+        behavior_log_probs_batch = np.stack([r['behavior_log_probs'] for r in rollouts])
+        bootstrap_values = np.array([r['bootstrap_value'] for r in rollouts])
+        
+        # To tensors
+        obs = torch.from_numpy(obs_batch).float().to(self.device)
+        features = torch.from_numpy(feat_batch).float().to(self.device)
+        actions = torch.from_numpy(actions_batch).long().to(self.device)
+        rewards = torch.from_numpy(rewards_batch).float().to(self.device)
+        dones = torch.from_numpy(dones_batch).float().to(self.device)
+        behavior_log_probs = torch.from_numpy(behavior_log_probs_batch).float().to(self.device)
+        bootstrap_vals = torch.from_numpy(bootstrap_values).float().to(self.device)
+        
+        # Forward pass mit target policy
+        target_log_probs, values, entropy = self._compute_target_log_probs(obs, features, actions)
+        
+        # V-trace targets
+        with torch.no_grad():
+            vs, advantages, rhos = compute_vtrace(
+                behavior_log_probs=behavior_log_probs,
+                target_log_probs=target_log_probs.detach(),
+                actions=actions,
+                rewards=rewards,
+                values=values.detach(),
+                bootstrap_values=bootstrap_vals,
+                dones=dones,
+                gamma=self.gamma,
+                rho_bar=self.rho_bar,
+                c_bar=self.c_bar,
             )
-            all_obs.append(rollout['obs'])
-            all_features.append(rollout['features'])
-            all_actions.append(rollout['actions'])
-            all_advantages.append(advantages)
-            all_returns.append(returns)
-            all_old_log_probs.append(rollout['log_probs'])
         
-        # Concatenate
-        obs = torch.from_numpy(np.concatenate(all_obs)).float().to(self.device)
-        features = torch.from_numpy(np.concatenate(all_features)).float().to(self.device)
-        actions = torch.from_numpy(np.concatenate(all_actions)).long().to(self.device)
-        advantages = torch.from_numpy(np.concatenate(all_advantages)).float().to(self.device)
-        returns = torch.from_numpy(np.concatenate(all_returns)).float().to(self.device)
-        old_log_probs = torch.from_numpy(np.concatenate(all_old_log_probs)).float().to(self.device)
+        # Policy loss (policy gradient mit V-trace advantages)
+        policy_loss = -(target_log_probs * advantages.detach()).mean()
         
-        # Normalize advantages
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        # Value loss (MSE zu V-trace targets)
+        value_loss = F.mse_loss(values, vs.detach())
         
-        # PPO epochs
-        batch_size = len(obs)
-        total_loss, policy_loss_sum, value_loss_sum, entropy_sum = 0, 0, 0, 0
-        num_updates = 0
+        # Entropy bonus
+        entropy_loss = -entropy.mean()
         
-        for _ in range(self.num_epochs):
-            indices = torch.randperm(batch_size, device=self.device)
-            
-            for start in range(0, batch_size, self.minibatch_size):
-                end = min(start + self.minibatch_size, batch_size)
-                mb_idx = indices[start:end]
-                
-                # Evaluate
-                log_probs, entropy, values = self.model.evaluate(
-                    obs[mb_idx], features[mb_idx], actions[mb_idx]
-                )
-                
-                # Policy loss (clipped)
-                ratio = torch.exp(log_probs - old_log_probs[mb_idx])
-                surr1 = ratio * advantages[mb_idx]
-                surr2 = torch.clamp(ratio, 1 - self.clip_eps, 1 + self.clip_eps) * advantages[mb_idx]
-                policy_loss = -torch.min(surr1, surr2).mean()
-                
-                # Value loss
-                value_loss = F.mse_loss(values, returns[mb_idx])
-                
-                # Entropy bonus
-                entropy_loss = -entropy.mean()
-                
-                # Total loss
-                loss = policy_loss + self.value_coeff * value_loss + self.entropy_coeff * entropy_loss
-                
-                # Update
-                self.optimizer.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
-                self.optimizer.step()
-                
-                total_loss += loss.item()
-                policy_loss_sum += policy_loss.item()
-                value_loss_sum += value_loss.item()
-                entropy_sum += entropy.mean().item()
-                num_updates += 1
+        # Total loss
+        loss = policy_loss + self.value_coeff * value_loss + self.entropy_coeff * entropy_loss
+        
+        # Optimize
+        self.optimizer.zero_grad()
+        loss.backward()
+        grad_norm = nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+        self.optimizer.step()
         
         self.update_count += 1
         
         return {
-            'loss': total_loss / num_updates,
-            'policy_loss': policy_loss_sum / num_updates,
-            'value_loss': value_loss_sum / num_updates,
-            'entropy': entropy_sum / num_updates,
+            'loss': loss.item(),
+            'policy_loss': policy_loss.item(),
+            'value_loss': value_loss.item(),
+            'entropy': entropy.mean().item(),
+            'grad_norm': grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm,
+            'mean_rho': rhos.mean().item(),
+            'max_rho': rhos.max().item(),
         }
     
-    def train(self, total_steps: int = 50_000_000, log_interval: int = 10, checkpoint_interval: int = 100):
-        """Main training loop."""
-        print(f"\nStarting training for {total_steps:,} steps...")
+    def train(
+        self, 
+        total_steps: int = 50_000_000, 
+        log_interval: int = 10, 
+        checkpoint_interval: int = 100,
+        weight_sync_interval: int = 1,  # Wie oft weights broadcasten
+    ):
+        print(f"\nStarting IMPALA training for {total_steps:,} steps...")
         self.start_time = time.time()
         
         # Initial weight sync
-        self._sync_weights()
+        self._broadcast_weights()
         
-        # Start initial rollouts
-        pending = {w.collect_rollout.remote(self.rollout_length): w for w in self.workers}
+        # Starte alle Worker
+        for worker in self.workers:
+            ref = worker.collect_rollout.remote()
+            self.pending_rollouts[ref] = worker
         
         while self.total_steps < total_steps:
-            # Wait for rollouts
-            done_refs, _ = ray.wait(list(pending.keys()), num_returns=len(pending))
+            # Warte auf mindestens batch_size Rollouts
+            while len(self.rollout_queue) < self.batch_size:
+                # Warte auf einen fertigen Rollout
+                done_refs, _ = ray.wait(list(self.pending_rollouts.keys()), num_returns=1)
+                
+                for ref in done_refs:
+                    worker = self.pending_rollouts.pop(ref)
+                    rollout = ray.get(ref)
+                    self.rollout_queue.append(rollout)
+                    
+                    # Stats tracken
+                    self.total_steps += len(rollout['obs'])
+                    for ep in rollout['completed_episodes']:
+                        self.episode_returns.append(ep['return'])
+                        self.episode_wins.append(1.0 if ep['won'] else 0.0)
+                        self.episode_lengths.append(ep['length'])
+                    self.recent_rewards.extend(rollout['step_rewards'])
+                    
+                    # Add to Golden Memory
+                    if self.use_golden_memory:
+                        self.golden_memory.add(rollout)
+                    
+                    # Worker sofort wieder starten (async!)
+                    # Update weights periodisch
+                    if self.update_count % weight_sync_interval == 0:
+                        self._update_worker_weights(worker)
+                    
+                    new_ref = worker.collect_rollout.remote()
+                    self.pending_rollouts[new_ref] = worker
             
-            rollouts = []
-            for ref in done_refs:
-                worker = pending.pop(ref)
-                rollout = ray.get(ref)
-                rollouts.append(rollout)
-                
-                # Track steps
-                self.total_steps += len(rollout['obs'])
-                
-                # Track completed episodes
-                for ep in rollout['completed_episodes']:
-                    self.episode_returns.append(ep['return'])
-                    self.episode_wins.append(1.0 if ep['won'] else 0.0)
-                    self.episode_lengths.append(ep['length'])
-                
-                # Track step rewards
-                self.recent_rewards.extend(rollout['step_rewards'])
-                
-                # Queue next rollout
-                pending[worker.collect_rollout.remote(self.rollout_length)] = worker
+            # Batch für Update - mit Golden Memory Mix
+            fresh_batch = self.rollout_queue[:self.batch_size]
+            self.rollout_queue = self.rollout_queue[self.batch_size:]
+            
+            if self.use_golden_memory and len(self.golden_memory) > 0:
+                batch = self.golden_memory.get_golden_batch(fresh_batch, self.batch_size)
+            else:
+                batch = fresh_batch
             
             # Update
-            stats = self._update(rollouts)
+            stats = self._update(batch)
             
-            # Sync weights
-            self._sync_weights()
+            # Stats berechnen (für Logging und 100% Check)
+            win_rate = np.mean(self.episode_wins) * 100 if self.episode_wins else 0
+            mean_return = np.mean(self.episode_returns) if self.episode_returns else 0
+            max_return = np.max(self.episode_returns) if self.episode_returns else 0
             
             # Logging
             if self.update_count % log_interval == 0:
                 elapsed = time.time() - self.start_time
                 sps = self.total_steps / elapsed if elapsed > 0 else 0
                 
-                # Episode stats
-                win_rate = np.mean(self.episode_wins) * 100 if self.episode_wins else 0
-                mean_return = np.mean(self.episode_returns) if self.episode_returns else 0
-                mean_length = np.mean(self.episode_lengths) if self.episode_lengths else 0
-                
-                # Step reward stats (zeigt auch bei langen Episodes was)
-                mean_step_reward = np.mean(self.recent_rewards) if self.recent_rewards else 0
-                
-                print(f"[{self.update_count:4d}] {self.total_steps/1e6:.2f}M steps | "
+                print(f"[{self.update_count:4d}] {self.total_steps/1e6:.2f}M | "
                       f"{sps/1e3:.1f}k sps | "
                       f"Win: {win_rate:.1f}% | "
-                      f"Return: {mean_return:.2f} | "
-                      f"StepR: {mean_step_reward:.4f} | "
+                      f"Ret: {mean_return:.2f} | "
+                      f"Max: {max_return:.2f} | "
                       f"Loss: {stats['loss']:.3f} | "
-                      f"Ent: {stats['entropy']:.3f}")
+                      f"Ent: {stats['entropy']:.3f} | "
+                      f"ρ: {stats['mean_rho']:.2f}" + 
+                      (f" | GM: {len(self.golden_memory)}" if self.use_golden_memory else ""))
             
             # Checkpoint
             if self.update_count % checkpoint_interval == 0:
                 self._save_checkpoint()
+            
+            # Stop bei 100% Win Rate
+            if win_rate == 100.0 and len(self.episode_wins) >= 10:
+                print(f"\n🎉 100% Win Rate erreicht nach {self.total_steps/1e6:.2f}M steps!")
+                self._save_checkpoint(name=f"perfect_{self.update_count}")
+                break
         
-        # Final checkpoint
         self._save_checkpoint(final=True)
         print(f"\nTraining complete! Final win rate: {np.mean(self.episode_wins)*100:.1f}%")
     
-    def _save_checkpoint(self, final: bool = False):
-        name = "final" if final else f"update_{self.update_count}"
+    def _save_checkpoint(self, final: bool = False, name: str = None):
+        if name is None:
+            name = "final" if final else f"update_{self.update_count}"
         path = self.checkpoint_dir / f"checkpoint_{name}.pt"
-        torch.save({
+        
+        checkpoint = {
             'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
             'total_steps': self.total_steps,
             'update_count': self.update_count,
             'win_rate': np.mean(self.episode_wins) if self.episode_wins else 0,
-        }, path)
+            'episode_returns': list(self.episode_returns),
+            'episode_wins': list(self.episode_wins),
+            'episode_lengths': list(self.episode_lengths),
+            'recent_rewards': list(self.recent_rewards),
+            'config': {
+                'd_model': self.d_model,
+                'd_state': self.d_state,
+                'num_layers': self.num_layers,
+                'rho_bar': self.rho_bar,
+                'c_bar': self.c_bar,
+                'optimizer': self.optimizer_name,
+                'lr': self.lr,
+                'gamma': self.gamma,
+                'entropy_coeff': self.entropy_coeff,
+                'value_coeff': self.value_coeff,
+            }
+        }
+        
+        # Save Golden Memory
+        if self.use_golden_memory and self.golden_memory is not None:
+            checkpoint['golden_memory'] = {
+                'buffer': self.golden_memory.buffer,
+                'returns': self.golden_memory.returns,
+                'stats': self.golden_memory.stats(),
+            }
+        
+        torch.save(checkpoint, path)
         print(f"  Saved: {path}")
     
+    def load_checkpoint(self, checkpoint_path: str):
+        """Load checkpoint and restore training state."""
+        path = Path(checkpoint_path)
+        if not path.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {path}")
+        
+        print(f"Loading checkpoint: {path}")
+        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        
+        # Load model weights
+        self.model.load_state_dict(checkpoint['model_state_dict'])
+        
+        # Load optimizer state with proper device mapping
+        if 'optimizer_state_dict' in checkpoint:
+            opt_state = checkpoint['optimizer_state_dict']
+            
+            # Move optimizer state tensors to correct device
+            for state in opt_state['state'].values():
+                for k, v in state.items():
+                    if isinstance(v, torch.Tensor):
+                        state[k] = v.to(self.device)
+            
+            self.optimizer.load_state_dict(opt_state)
+            print(f"  Restored optimizer state (Adam momentum/variance buffers)")
+        
+        # Restore training state
+        self.total_steps = checkpoint.get('total_steps', 0)
+        self.update_count = checkpoint.get('update_count', 0)
+        
+        # Restore episode stats
+        if 'episode_returns' in checkpoint:
+            self.episode_returns = deque(checkpoint['episode_returns'], maxlen=100)
+        if 'episode_wins' in checkpoint:
+            self.episode_wins = deque(checkpoint['episode_wins'], maxlen=100)
+        if 'episode_lengths' in checkpoint:
+            self.episode_lengths = deque(checkpoint['episode_lengths'], maxlen=100)
+        if 'recent_rewards' in checkpoint:
+            self.recent_rewards = deque(checkpoint['recent_rewards'], maxlen=1000)
+        
+        # Restore Golden Memory (optional - kann instabil sein nach Resume)
+        if self.use_golden_memory and 'golden_memory' in checkpoint:
+            # WICHTIG: Golden Memory enthält alte behavior_log_probs die nicht mehr
+            # zur aktuellen Policy passen. Das kann Training destabilisieren.
+            # Option 1: Clearen (sicherer)
+            # Option 2: Laden (riskant, aber schneller warmup)
+            
+            CLEAR_GOLDEN_ON_RESUME = True  # Auf False setzen wenn du es behalten willst
+            
+            if CLEAR_GOLDEN_ON_RESUME:
+                self.golden_memory.buffer = []
+                self.golden_memory.returns = []
+                print(f"  Golden Memory CLEARED (alte behavior_log_probs inkompatibel)")
+            else:
+                gm_data = checkpoint['golden_memory']
+                self.golden_memory.buffer = gm_data.get('buffer', [])
+                self.golden_memory.returns = gm_data.get('returns', [])
+                print(f"  ⚠️ Restored Golden Memory: {len(self.golden_memory)} rollouts (VORSICHT: alte log_probs!)")
+        
+        # Print restored state
+        win_rate = checkpoint.get('win_rate', 0) * 100
+        print(f"  Restored: {self.total_steps/1e6:.2f}M steps, {self.update_count} updates, {win_rate:.1f}% win rate")
+        
+        return checkpoint
+    
     def close(self):
+        # Cancel pending (ohne force für actor tasks)
+        for ref in list(self.pending_rollouts.keys()):
+            try:
+                ray.cancel(ref)
+            except Exception:
+                pass
+        
+        # Close workers
         for w in self.workers:
             try:
-                ray.get(w.close.remote())
-            except:
+                ray.get(w.close.remote(), timeout=5)
+            except Exception:
                 pass
+        
         ray.shutdown()
 
 
@@ -781,33 +1163,49 @@ class PPOTrainer:
 # =============================================================================
 
 def main():
-    trainer = PPOTrainer(
+    # =========================================================================
+    # CONFIG - Hier anpassen!
+    # =========================================================================
+    RESUME_FROM = None  # Pfad zum Checkpoint, z.B. "./checkpoints_impala/checkpoint_update_500.pt"
+    
+    learner = IMPALALearner(
         num_workers=24,
-        num_agents=1,  # Start mit 1 Agent
+        num_agents=1,
         rollout_length=256,
+        batch_size=8,  # 8 Rollouts pro Update
         lr=3e-4,
         gamma=0.99,
-        gae_lambda=0.95,
-        clip_eps=0.2,
+        rho_bar=1.0,
+        c_bar=1.0,
         value_coeff=0.5,
-        entropy_coeff=0.01,
-        max_grad_norm=0.5,
-        num_epochs=4,
-        minibatch_size=512,
+        entropy_coeff=0.001,
+        max_grad_norm=40.0,
+        optimizer="adam",  # "adam", "adamw", "rmsprop"
+        weight_decay=0.0,
+        # Golden Memory
+        use_golden_memory=True,
+        golden_capacity=256,
+        golden_ratio=0.25,  # 25% des Batches aus Golden Memory
+        golden_mode="top_return",  # "top_return", "wins_only", "mixed"
         device="cuda",
-        checkpoint_dir="./checkpoints_ippo_v2",
+        checkpoint_dir="./checkpoints_impala",
+        resume_from=RESUME_FROM,  # Checkpoint zum Weitermachen
+        d_model=128,
+        d_state=64,
+        num_layers=2,
     )
     
     try:
-        trainer.train(
+        learner.train(
             total_steps=50_000_000,
             log_interval=10,
             checkpoint_interval=100,
+            weight_sync_interval=1,
         )
     except KeyboardInterrupt:
         print("\nInterrupted!")
     finally:
-        trainer.close()
+        learner.close()
 
 
 if __name__ == "__main__":
