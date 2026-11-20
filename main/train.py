@@ -98,7 +98,13 @@ DGX_E1 = {"agent": "impala", "preset": "DGX_E1", "train_seconds": 2 * 3600, "pat
           "env": {"rewards": "scoring"}, "ray": {"worker": dict(DGX_CPU)}, "learner": {"num_workers": 16},
           "impala": {"device": "cuda", "lr": 3.5e-4, "gamma": 0.997, "value_coeff": 0.5},
           "eval": {"every": 50, "games": 30, "actor": dict(DGX_CPU)}, "checkpoint_every": 50, "log_every": 10}
-RUNS = {"CPU_TRY": CPU_TRY, "GPU_E0": GPU_E0, "GPU_D0": GPU_D0, "DGX_EXPERT": DGX_EXPERT, "DGX_BC": DGX_BC, "DGX_E1": DGX_E1}
+DGX_D1 = {"agent": "dreamer", "preset": "DGX_D1", "train_seconds": 24 * 3600, "env": {"rewards": "scoring,checkpoints"},
+          "ray": {"worker": dict(DGX_CPU)}, "learner": {"num_workers": 24},
+          "dreamer": {"device": "cuda", "train_ratio": 32, "replay_cap": 1_000_000, "prefill": 20_000, "model": {"units": 512, "deter": 512, "hidden": 512}},
+          "eval": {"every": 50, "games": 30, "actor": dict(DGX_CPU)}, "checkpoint_every": 50, "log_every": 10}
+DGX_D2 = copy.deepcopy(DGX_D1)
+DGX_D2.update({"preset": "DGX_D2", "dreamer": {**DGX_D1["dreamer"], "model": {"units": 1024, "deter": 1024, "hidden": 1024, "stoch": 32, "discrete": 32}}})
+RUNS = {"CPU_TRY": CPU_TRY, "GPU_E0": GPU_E0, "GPU_D0": GPU_D0, "DGX_EXPERT": DGX_EXPERT, "DGX_BC": DGX_BC, "DGX_E1": DGX_E1, "DGX_D1": DGX_D1, "DGX_D2": DGX_D2}
 
 def deep_merge(base: dict, over: dict) -> dict:
     for k, v in over.items():
