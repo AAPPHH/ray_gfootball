@@ -104,7 +104,13 @@ DGX_D1 = {"agent": "dreamer", "preset": "DGX_D1", "train_seconds": 24 * 3600, "e
           "eval": {"every": 50, "games": 30, "actor": dict(DGX_CPU)}, "checkpoint_every": 50, "log_every": 10}
 DGX_D2 = copy.deepcopy(DGX_D1)
 DGX_D2.update({"preset": "DGX_D2", "dreamer": {**DGX_D1["dreamer"], "model": {"units": 1024, "deter": 1024, "hidden": 1024, "stoch": 32, "discrete": 32}}})
-RUNS = {"CPU_TRY": CPU_TRY, "GPU_E0": GPU_E0, "GPU_D0": GPU_D0, "DGX_EXPERT": DGX_EXPERT, "DGX_BC": DGX_BC, "DGX_E1": DGX_E1, "DGX_D1": DGX_D1, "DGX_D2": DGX_D2}
+FAST = {"amp": "bf16", "fast": True, "graph": True, "graph_ac": True, "graph_strict": False}
+DGX_D3 = copy.deepcopy(DGX_D1)
+DGX_D3.update({"preset": "DGX_D3", "dreamer": {**DGX_D1["dreamer"], "batch": 64, "model": {**DGX_D1["dreamer"]["model"], **FAST}}})
+DGX_D4 = copy.deepcopy(DGX_D2)
+DGX_D4.update({"preset": "DGX_D4", "dreamer": {**DGX_D2["dreamer"], "batch": 64, "model": {**DGX_D2["dreamer"]["model"], **FAST}}})
+RUNS = {"CPU_TRY": CPU_TRY, "GPU_E0": GPU_E0, "GPU_D0": GPU_D0, "DGX_EXPERT": DGX_EXPERT, "DGX_BC": DGX_BC, "DGX_E1": DGX_E1, "DGX_D1": DGX_D1, "DGX_D2": DGX_D2,
+        "DGX_D3": DGX_D3, "DGX_D4": DGX_D4}
 
 def deep_merge(base: dict, over: dict) -> dict:
     for k, v in over.items():
