@@ -1,3 +1,4 @@
+import hashlib
 import json
 import pickle
 import re
@@ -28,6 +29,60 @@ GAME_STEPS = 3000
 
 def goal_event(rew: float) -> int:
     return 1 if rew > 0.5 else -1 if rew < -0.5 else 0
+
+class ExpertRewards:
+    @staticmethod
+    def kickoff(obs: np.ndarray) -> np.ndarray:
+        centre = np.linalg.norm(obs[:, 88:90], axis=1) < 0.02
+        rew = np.zeros(len(obs), np.float32)
+        last = -30
+        for t in np.where(centre[1:] & ~centre[:-1])[0] + 1:
+            if t <= 5 or abs(t - GAME_STEPS // 2) <= 3 or t - last <= 30:
+                continue
+            bx = obs[max(t - 10, 0):t, 88]
+            rew[t] = 1.0 if bx.max() > 0.9 else -1.0 if bx.min() < -0.9 else 0.0
+            last = t
+        return rew
+
+    @staticmethod
+    def rows(obs: np.ndarray) -> np.ndarray:
+        rew = np.zeros(len(obs), np.float32)
+        rew[:-1] = ExpertRewards.kickoff(obs)[1:]
+        return rew
+
+    @staticmethod
+    def verified(source) -> bool:
+        meta = Path(source) / "meta.json" if not isinstance(source, pa.Table) and Path(source).is_dir() else None
+        return bool(meta and meta.is_file() and json.loads(meta.read_text()).get("rewards_verified"))
+
+class ExpertFixer:
+    @staticmethod
+    def sha256(path) -> str:
+        h = hashlib.sha256()
+        p = Path(path)
+        for f in sorted(p.glob("shard_*.parquet")) if p.is_dir() else [p]:
+            h.update(f.read_bytes())
+        return h.hexdigest()
+
+    @staticmethod
+    def fix(table: pa.Table) -> tuple:
+        df = table.to_pandas()
+        obs = np.stack([np.frombuffer(b, dtype=np.float32) for b in df["obs"]])
+        rew, score = np.zeros(len(df), np.float32), np.zeros(len(df), np.int64)
+        goals, disagree = {}, []
+        for ep, ix in df.groupby("episode_id").indices.items():
+            ix = ix[np.argsort(df["step"].values[ix], kind="stable")]
+            new = ExpertRewards.rows(obs[ix])
+            rew[ix], score[ix] = new, np.cumsum(new).astype(np.int64)
+            goals[int(ep)] = [int((new > 0).sum()), int((new < 0).sum())]
+            if not np.array_equal(df["reward"].values[ix][df["reward"].values[ix] != 0], new[new != 0]):
+                disagree.append(int(ep))
+        cols = {n: table.column(n) for n in table.column_names}
+        for name, vals in (("reward", rew), ("score", score)):
+            cols[name] = pa.array(vals, type=table.schema.field(name).type)
+        out = pa.table(cols, schema=table.schema)
+        changed = [int(ep) for ep, ix in df.groupby("episode_id").indices.items() if not (np.array_equal(rew[ix], df["reward"].values[ix]) and np.array_equal(score[ix], df["score"].values[ix]))]
+        return out, {"goals": goals, "disagree": disagree, "changed": changed}
 
 def raw_obs(x) -> np.ndarray:
     return np.array(x).flatten()[:OBS_DIM].astype(np.float32)

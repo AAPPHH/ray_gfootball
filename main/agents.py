@@ -14,7 +14,7 @@ from deep_rl_architectures.dreamer_core import Noise, Replay
 from deep_rl_architectures.impala import PopArtAdapter, impala_loss, impala_targets
 from deep_rl_architectures.sil import GoldenMemory, sil_clipped_step, sil_mc_returns
 from football_env import read_table
-from football_env import FEATURE_DIM, GAME_STEPS, NO_ACTION, NUM_ACTIONS, OBS_DIM, FeatureEngineer
+from football_env import FEATURE_DIM, ExpertRewards, GAME_STEPS, NO_ACTION, NUM_ACTIONS, OBS_DIM, FeatureEngineer
 
 VTRACE = {"rho_bar": 1.0, "c_bar": 1.0, "log_rho_clip": 20.0, "adv_sigma_norm": False, "value_loss_form": "mse"}
 DREAMER_POLICY_KEYS = ("enc", "rssm", "actor")
@@ -483,19 +483,6 @@ class ImpalaAgent(Agent):
     opt = property(lambda self: self.optimizer)
 
 class DreamerExpertReplay(Replay):
-    @staticmethod
-    def goal_rewards(obs: np.ndarray) -> np.ndarray:
-        centre = np.linalg.norm(obs[:, 88:90], axis=1) < 0.02
-        rew = np.zeros(len(obs), np.float32)
-        last = -30
-        for t in np.where(centre[1:] & ~centre[:-1])[0] + 1:
-            if t <= 5 or abs(t - GAME_STEPS // 2) <= 3 or t - last <= 30:
-                continue
-            bx = obs[max(t - 10, 0):t, 88]
-            rew[t] = 1.0 if bx.max() > 0.9 else -1.0 if bx.min() < -0.9 else 0.0
-            last = t
-        return rew
-
     def __init__(self, source, T: int):
         df = read_table(source).to_pandas().sort_values(["episode_id", "step"], kind="stable").reset_index(drop=True)
         eps = [ix for ix in df.groupby("episode_id", sort=True).indices.values() if len(ix) + 1 >= T]
@@ -503,7 +490,7 @@ class DreamerExpertReplay(Replay):
             raise ValueError(f"expert data {source} has no episode with at least {T - 1} steps")
         O, A = OBS_DIM + FEATURE_DIM, NUM_ACTIONS
         super().__init__(len(eps), max(len(ix) for ix in eps) + 1, {"obs": O, "priv": 1, "act": A, "rew": 1, "first": 1, "term": 1})
-        self.steps, self.episodes = 0, len(eps)
+        self.steps, self.episodes, verified = 0, len(eps), ExpertRewards.verified(source)
         for e, ix in enumerate(eps):
             part = df.iloc[ix]
             obs = np.stack([np.frombuffer(b, dtype=np.float32) for b in part["obs"]])
@@ -515,7 +502,10 @@ class DreamerExpertReplay(Replay):
             d["obs"][e, :n] = np.concatenate([obs, feat], axis=1)
             d["obs"][e, n] = d["obs"][e, n - 1]
             d["act"][e, np.arange(n), part["action"].values.astype(np.int64)] = 1.0
-            d["rew"][e, :n, 0] = self.goal_rewards(obs)
+            if verified:
+                d["rew"][e, 1:n + 1, 0] = part["reward"].values.astype(np.float32)
+            else:
+                d["rew"][e, :n, 0] = ExpertRewards.kickoff(obs)
             d["first"][e, 0] = 1.0
             d["term"][e, n] = float(n < GAME_STEPS)
             self.n[e], self.ptr[e], self.steps = n + 1, (n + 1) % self.cap, self.steps + n
