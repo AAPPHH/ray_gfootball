@@ -158,7 +158,8 @@ class CheckpointSource:
             raise FileNotFoundError(f"checkpoint {ref}: {self.path} not found")
         self.state = torch.load(self.path, map_location="cpu", weights_only=False)
         self.kind = self.state.get("agent", "impala")
-        self.meta = store.meta(self.run_id) if self.run_id else {}
+        meta_path = self.path.parent.parent / "run_meta.json"
+        self.meta = json.loads(meta_path.read_text()) if self.run_id and meta_path.is_file() else {}
 
     def spec(self, cfg: dict, model: dict = None) -> dict:
         base = deep_merge(copy.deepcopy(CONFIG), {"lake": cfg["lake"], **copy.deepcopy(self.meta.get("config") or {}), "agent": self.kind})

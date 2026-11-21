@@ -94,6 +94,13 @@ class Resolution(unittest.TestCase):
         self.assertEqual(c.run_id, run_id)
         self.assertEqual(c.info()["update"], 7)
 
+    def test_plain_path_reads_meta_beside_checkpoint(self):
+        lake = small_cfg("impala")["lake"]
+        store, run_id, cfg = make_run("impala", lake)
+        other = GameLake(os.path.join(lake, "other_root"))
+        src = tr.CheckpointSource(other, str(store.lake.run_dir(run_id) / "checkpoints" / "final.pt"))
+        self.assertEqual(src.meta["config"]["agent"], cfg["agent"])
+
     def test_unknown_checkpoints_fail(self):
         lake = small_cfg("impala")["lake"]
         store, run_id, _ = make_run("impala", lake)
