@@ -357,7 +357,7 @@ class FailFast(Patched):
             t.close()
         cfg = short_cfg("dreamer", lake)
         cfg["paths"].update(warmstart="/nonexistent/w.pt", expert="/nonexistent/e.parquet")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(FileNotFoundError):
             tr.LeagueTrainer(cfg)
 
     def test_dreamer_default_paths_are_off(self):
@@ -386,7 +386,7 @@ class Workflow(Patched):
         write_expert(store, 3)
         small = {"impala": copy.deepcopy(small_cfg("impala")["impala"])}
         with contextlib.redirect_stdout(io.StringIO()):
-            tr.run({"mode": "bc", "lake": lake, "preset": "T", "paths": {"expert": "lake:expert", "warmstart": None}, "bc": {"epochs": 2, "batch_size": 16}, **small})
+            tr.run({"mode": "bc", "lake": lake, "preset": "T", "paths": {"expert": "lake:expert", "warmstart": None}, "bc": {"epochs": 2, "batch_size": 16}, "expert_split": {"val_episodes": 1, "seed": 0}, **small})
         bc = [m for m in store.metas() if m["kind"] == "bc"]
         self.assertEqual(len(bc), 1)
         self.assertTrue(bc[0]["run_id"].startswith("bc_T_"))

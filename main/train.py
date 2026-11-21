@@ -9,8 +9,8 @@ import numpy as np
 import torch
 import ray
 import deep_rl_architectures
-from agents import DREAMER_POLICY_KEYS, VTRACE, BCWarmstart, ExpertAccuracy, make_agent
-from football_env import ExpertFixer, GameLake, generate_expert, is_ref, read_table, split_ref
+from agents import DREAMER_POLICY_KEYS, VTRACE, BCWarmstart, DreamerPretrain, ExpertAccuracy, make_agent
+from football_env import ExpertFixer, ExpertSplit, GameLake, generate_expert, is_ref, read_table, split_ref
 from league import TS_ENV, CheckpointEvaluator, EvalRunner, PureLeague, SelfPlayWorker, StickyDispatcher
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +52,7 @@ CONFIG = {
             "trunc_decay": 0.99, "ens_boot": 0.8, "ens_graph": False,
         },
     ),
+    "dreamer_pretrain": {"wm_steps": 20000, "ac_steps": 5000, "ac_mode": "bc", "val_batches": 8, "bc_lr": 1e-3, "log_every": 100, "seed": 0},
     "eval": {"every": 50, "greedy": False, "games": 50, "bots": ["bot_easy", "bot_medium", "bot_hard"], "torch_threads": 1,
              "actor": {"num_cpus": 1, "num_gpus": 0, "memory": 2 * GIB}},
     "expert_gen": {
@@ -61,7 +62,8 @@ CONFIG = {
     },
     "fix_expert": {"input": "lake:expert@2", "dataset": "expert"},
     "eval_ckpt": {"ckpt": None, "bots": ["bot_easy", "bot_medium", "bot_hard"], "games": 30, "greedy": False, "workers": 12, "model": None},
-    "expert_acc": {"ckpt": None, "dataset": "lake:expert", "holdout": 0.1, "model": None},
+    "expert_split": {"val_episodes": 6, "seed": 0},
+    "expert_acc": {"ckpt": None, "dataset": "lake:expert", "model": None},
     "bc": {"epochs": 20, "batch_size": 512, "lr": 1e-3},
     "train_seconds": 24 * 3600,
     "log_every": 10,
@@ -114,13 +116,18 @@ DGX_D4 = copy.deepcopy(DGX_D2)
 DGX_D4.update({"preset": "DGX_D4", "dreamer": {**DGX_D2["dreamer"], "batch": 64, "model": {**DGX_D2["dreamer"]["model"], **FAST}}})
 # D5 uses the dataset rewards when meta marks them verified (v3+), else recomputes from obs (+1 goal, -1 conceded)
 DGX_D5 = copy.deepcopy(DGX_D3)
-DGX_D5.update({"preset": "DGX_D5", "paths": {"warmstart": None, "expert": "lake:expert"},
+DGX_D5.update({"preset": "DGX_D5", "paths": {"warmstart": None, "expert": "lake:expert@4"},
                "dreamer": {**DGX_D3["dreamer"], "expert_frac": 0.25, "bc_lr": 1e-4, "log_keys": CONFIG["dreamer"]["log_keys"] + ["bc_loss", "bc_acc"]}})
 DGX_EVAL = {"mode": "eval_ckpt", "preset": "DGX_EVAL", "ray": {"worker": dict(DGX_CPU)}, "eval": {"actor": dict(DGX_CPU)},
             "eval_ckpt": {"bots": ["bot_easy", "bot_medium", "bot_hard"], "games": 30, "greedy": False, "workers": 12}}
-DGX_EXPACC = {"mode": "expert_acc", "preset": "DGX_EXPACC", "expert_acc": {"dataset": "lake:expert", "holdout": 0.1}}
+DGX_EXPACC = {"mode": "expert_acc", "preset": "DGX_EXPACC", "expert_acc": {"dataset": "lake:expert"}}
+DGX_DP = copy.deepcopy(DGX_D3)
+DGX_DP.update({"preset": "DGX_DP", "mode": "dreamer_pretrain", "paths": {"warmstart": None, "expert": "lake:expert@4"},
+               "dreamer_pretrain": {"wm_steps": 20000, "ac_steps": 5000, "ac_mode": "bc+ac"}})
+DGX_D6 = copy.deepcopy(DGX_D5)
+DGX_D6.update({"preset": "DGX_D6", "env": {**DGX_D5["env"], "rewards": "scoring"}, "paths": {"warmstart": "lake:dreamer_pretrain", "expert": "lake:expert@4"}})
 RUNS = {"CPU_TRY": CPU_TRY, "GPU_E0": GPU_E0, "GPU_D0": GPU_D0, "DGX_EXPERT": DGX_EXPERT, "DGX_BC": DGX_BC, "DGX_E1": DGX_E1, "DGX_D1": DGX_D1, "DGX_D2": DGX_D2,
-        "DGX_D3": DGX_D3, "DGX_D4": DGX_D4, "DGX_D5": DGX_D5, "DGX_EVAL": DGX_EVAL, "DGX_EXPACC": DGX_EXPACC}
+        "DGX_D3": DGX_D3, "DGX_D4": DGX_D4, "DGX_D5": DGX_D5, "DGX_EVAL": DGX_EVAL, "DGX_EXPACC": DGX_EXPACC, "DGX_DP": DGX_DP, "DGX_D6": DGX_D6}
 
 def deep_merge(base: dict, over: dict) -> dict:
     for k, v in over.items():
@@ -130,13 +137,14 @@ def deep_merge(base: dict, over: dict) -> dict:
 def agent_spec(cfg: dict, resolve: bool = True, resumed: bool = False, pinned: dict = None) -> dict:
     kind, l = cfg["agent"], cfg["learner"]
     spec = {"agent": kind, **copy.deepcopy(cfg[kind]), **{k: l[k] for k in ("rollout_len", "batch_size", "goal_traj_len", "num_workers")}}
-    if kind == "dreamer" and resolve and cfg["paths"]["warmstart"]:
-        raise ValueError(f"dreamer has no warmstart, set paths.warmstart to None (got {cfg['paths']['warmstart']!r})")
-    if kind == "dreamer" and resolve and cfg["paths"]["expert"]:
+    warm = cfg["paths"]["warmstart"]
+    if kind == "dreamer" and resolve and warm and is_ref(warm) and split_ref(warm)[0] != "dreamer_pretrain":
+        raise ValueError(f"dreamer warmstart must be 'lake:dreamer_pretrain[@run_id]' or a checkpoint file (got {warm!r})")
+    if kind == "dreamer" and resolve and (warm or cfg["paths"]["expert"]):
         src = GameLake(cfg["lake"]).sources(cfg, resumed, pinned)
-        if not src["expert"]:
+        if cfg["paths"]["expert"] and not src["expert"]:
             raise FileNotFoundError(f"expert data {cfg['paths']['expert']} is not pinned in the resumed run")
-        spec.update(sources=src, expert=src["expert"]["path"])
+        spec.update(sources=src, expert=src["expert"] and src["expert"]["path"], warmstart=src["warmstart"] and src["warmstart"]["path"])
     if kind == "impala" and resolve:
         src = GameLake(cfg["lake"]).sources(cfg, resumed, pinned)
         spec.update(sources=src, **{k: v["path"] if v else None for k, v in src.items()})
@@ -378,10 +386,12 @@ class LeagueTrainer:
             ray.kill(w)
 
 def run(overrides: dict = None):
-    base = copy.deepcopy(CONFIG)
-    if (overrides or {}).get("agent", base["agent"]) == "dreamer":
+    base, overrides = copy.deepcopy(CONFIG), dict(overrides or {})
+    if overrides.get("mode") == "dreamer_pretrain":
+        overrides = {"agent": "dreamer", **overrides}
+    if overrides.get("agent", base["agent"]) == "dreamer":
         base["paths"] = {"warmstart": None, "expert": None}
-    cfg = deep_merge(base, overrides or {})
+    cfg = deep_merge(base, overrides)
     torch.set_num_threads(cfg["learner"]["driver_threads"])
     store = GameLake(cfg["lake"])
     if cfg["mode"] == "bc":
@@ -389,8 +399,9 @@ def run(overrides: dict = None):
         if data is None:
             raise ValueError("bc mode needs paths.expert (e.g. 'lake:expert')")
         with store.open({**cfg, "agent": "impala"}, "bc", streams=("metrics",)) as run:
-            run.update_meta(dataset={k: data.get(k) for k in ("ref", "name", "version", "path")})
-            BCWarmstart(agent_spec({**cfg, "agent": "impala"}, resolve=False), data["path"], run.ckpt_path("final"), log=lambda row: run.log("metrics", row), **cfg["bc"]).run()
+            split = ExpertSplit(**cfg["expert_split"])
+            run.update_meta(dataset={k: data.get(k) for k in ("ref", "name", "version", "path")}, expert_split=split.info(read_table(data["path"])["episode_id"].to_pylist()))
+            BCWarmstart(agent_spec({**cfg, "agent": "impala"}, resolve=False), data["path"], run.ckpt_path("final"), log=lambda row: run.log("metrics", row), split=split, **cfg["bc"]).run()
             run.flush()
         return
     if cfg["mode"] == "fix_expert":
@@ -414,8 +425,9 @@ def run(overrides: dict = None):
         if data is None:
             raise ValueError("expert_acc needs expert_acc.dataset (e.g. 'lake:expert')")
         with store.open({**cfg, "agent": source.kind}, "expert_acc", streams=("metrics",)) as run:
-            run.update_meta(source=source.info(), dataset={k: data.get(k) for k in ("ref", "name", "version", "path")})
-            row = ExpertAccuracy(source.agent(cfg, c["model"]), data["path"], c["holdout"]).run()
+            split = ExpertSplit(**cfg["expert_split"])
+            run.update_meta(source=source.info(), dataset={k: data.get(k) for k in ("ref", "name", "version", "path")}, expert_split=split.info(read_table(data["path"])["episode_id"].to_pylist()))
+            row = ExpertAccuracy(source.agent(cfg, c["model"]), data["path"], split).run()
             run.log("metrics", {"update": source.state.get("updates"), **row})
             run.flush()
         print(f"expert_acc {source.ref} {row['agent']} top1={row['top1']:.1f}% ce={row['ce']:.4f} n={row['n']} episodes={row['episodes']}")
@@ -443,6 +455,20 @@ def run(overrides: dict = None):
         for bot, r in results.items():
             print(f"eval {source.ref} {bot} n={r['n']} {r['win']}/{r['draw']}/{r['loss']} wr={r['win_rate']*100:.0f}% [{r['ci_lo']*100:.0f},{r['ci_hi']*100:.0f}] gd={r['goal_diff']:+.2f}")
         return results
+    if cfg["mode"] == "dreamer_pretrain":
+        pre = cfg["dreamer_pretrain"]
+        if cfg["paths"]["expert"] is None:
+            raise ValueError("dreamer_pretrain mode needs paths.expert (e.g. 'lake:expert@4')")
+        cfg["dreamer"].update(bc_lr=pre["bc_lr"], expert_frac=0.0)
+        cfg["learner"]["num_workers"], cfg["dreamer"]["replay_cap"] = 1, 1
+        with store.open(cfg, "dreamer_pretrain", streams=("metrics",)) as run:
+            spec = agent_spec(cfg)
+            agent, split = make_agent(spec, learner=True), ExpertSplit(**cfg["expert_split"])
+            info = split.info(agent.expert.all_ids)
+            run.update_meta(dataset=spec["sources"]["expert"], expert_split=info)
+            DreamerPretrain(agent, pre, run.ckpt_path("final"), split, {"dataset": spec["sources"]["expert"], "expert_split": info}, log=lambda row: run.log("metrics", row)).run()
+            run.flush()
+        return
     if cfg["mode"] == "gen_expert":
         gen = cfg["expert_gen"]
         if gen["workers"] > 0:

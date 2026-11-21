@@ -155,7 +155,7 @@ class Modes(unittest.TestCase):
                 store, run_id, _ = make_run(kind, lake)
                 store.write_dataset("expert", fe.ExpertGenerator.table([fake_game(i, 70) for i in range(4)]), {"source": "test"})
                 with contextlib.redirect_stdout(io.StringIO()):
-                    row = tr.run({"mode": "expert_acc", "lake": lake, "preset": "T", "expert_acc": {"ckpt": f"lake:{run_id}", "holdout": 0.5}})
+                    row = tr.run({"mode": "expert_acc", "lake": lake, "preset": "T", "expert_acc": {"ckpt": f"lake:{run_id}"}, "expert_split": {"val_episodes": 2, "seed": 0}})
                 self.assertEqual(row["episodes"], 2)
                 self.assertEqual(row["n"], 140)
                 self.assertTrue(0.0 <= row["top1"] <= 100.0 and row["ce"] > 0.0)

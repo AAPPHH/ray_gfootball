@@ -147,7 +147,7 @@ class DreamerExpert(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "need paths.expert"):
             ag.make_agent(tr.agent_spec(cfg), learner=True)
         cfg["paths"]["warmstart"] = "lake:bc"
-        with self.assertRaisesRegex(ValueError, "no warmstart"):
+        with self.assertRaisesRegex(ValueError, "dreamer_pretrain"):
             tr.agent_spec(cfg)
         cfg = make_cfg(self.lake)
         cfg["paths"]["expert"] = "lake:expert"
@@ -180,7 +180,7 @@ class DreamerExpert(unittest.TestCase):
     def test_dgx_d5_preset(self):
         cfg = tr.deep_merge(copy.deepcopy({**tr.CONFIG, "paths": {"warmstart": None, "expert": None}}), copy.deepcopy(tr.RUNS["DGX_D5"]))
         d3 = tr.deep_merge(copy.deepcopy({**tr.CONFIG, "paths": {"warmstart": None, "expert": None}}), copy.deepcopy(tr.RUNS["DGX_D3"]))
-        self.assertEqual((cfg["paths"]["expert"], cfg["dreamer"]["expert_frac"], cfg["env"]["rewards"]), ("lake:expert", 0.25, "scoring,checkpoints"))
+        self.assertEqual((cfg["paths"]["expert"], cfg["dreamer"]["expert_frac"], cfg["env"]["rewards"]), ("lake:expert@4", 0.25, "scoring,checkpoints"))
         self.assertEqual((d3["dreamer"]["expert_frac"], d3["dreamer"]["bc_lr"], d3["paths"]["expert"]), (0.0, 0.0, None))
         self.assertEqual(cfg["dreamer"]["model"], d3["dreamer"]["model"])
         self.assertEqual(cfg["dreamer"]["batch"], 64)
@@ -188,6 +188,7 @@ class DreamerExpert(unittest.TestCase):
     def test_cpu_smoke_from_dgx_d5(self):
         cfg = tr.deep_merge(copy.deepcopy({**tr.CONFIG, "paths": {"warmstart": None, "expert": None}}), copy.deepcopy(tr.RUNS["DGX_D5"]))
         cfg = tr.deep_merge(cfg, {**copy.deepcopy(TINY), "lake": self.lake, "dreamer": {"device": "cpu", "T": 8, "batch": 8, "prefill": 0, "train_ratio": 1, "max_updates": 3}})
+        cfg = tr.deep_merge(cfg, {"paths": {"expert": "lake:expert"}})
         a = ag.make_agent(tr.agent_spec(cfg), learner=True)
         self.assertEqual(a.n_expert, 2)
         self.fill(a, 60)

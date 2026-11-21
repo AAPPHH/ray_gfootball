@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import ray
 import torch
@@ -55,6 +56,26 @@ class ExpertRewards:
     def verified(source) -> bool:
         meta = Path(source) / "meta.json" if not isinstance(source, pa.Table) and Path(source).is_dir() else None
         return bool(meta and meta.is_file() and json.loads(meta.read_text()).get("rewards_verified"))
+
+class ExpertSplit:
+    def __init__(self, val_episodes: int, seed: int):
+        self.k, self.seed = int(val_episodes), int(seed)
+
+    def ids(self, episode_ids) -> tuple:
+        ids = sorted(set(episode_ids))
+        if not 0 < self.k < len(ids):
+            raise ValueError(f"expert_split.val_episodes must be in [1, {len(ids) - 1}] for {len(ids)} expert episodes, got {self.k}")
+        order = np.random.default_rng(self.seed).permutation(len(ids))
+        return [ids[i] for i in sorted(order[self.k:])], [ids[i] for i in sorted(order[:self.k])]
+
+    def table(self, table: pa.Table) -> tuple:
+        train, hold = self.ids(table["episode_id"].to_pylist())
+        pick = lambda keep: table.filter(pc.is_in(table["episode_id"], value_set=pa.array(keep, type=table["episode_id"].type)))
+        return pick(train), pick(hold)
+
+    def info(self, episode_ids) -> dict:
+        train, hold = self.ids(episode_ids)
+        return {"seed": self.seed, "val_episodes": self.k, "holdout_ids": hold, "train_episodes": len(train)}
 
 class ExpertFixer:
     @staticmethod

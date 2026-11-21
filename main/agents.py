@@ -1,3 +1,4 @@
+import copy
 import math
 import time
 from pathlib import Path
@@ -493,6 +494,7 @@ class DreamerExpertReplay(Replay):
         O, A = OBS_DIM + FEATURE_DIM, NUM_ACTIONS
         super().__init__(len(eps), max(len(ix) for ix in eps) + 1, {"obs": O, "priv": 1, "act": A, "rew": 1, "first": 1, "term": 1})
         self.steps, self.episodes, verified = 0, len(eps), ExpertRewards.verified(source)
+        self.ids, self.all_ids = [int(df['episode_id'].iloc[ix[0]]) for ix in eps], sorted(set(df['episode_id'].tolist()))
         for e, ix in enumerate(eps):
             part = df.iloc[ix]
             obs = np.stack([np.frombuffer(b, dtype=np.float32) for b in part["obs"]])
@@ -512,6 +514,16 @@ class DreamerExpertReplay(Replay):
             d["term"][e, n] = float(n < GAME_STEPS)
             self.n[e], self.ptr[e], self.steps = n + 1, (n + 1) % self.cap, self.steps + n
 
+    def subset(self, ix):
+        part = copy.copy(self)
+        part.data, part.n, part.ptr, part.ids = {k: v[ix] for k, v in self.data.items()}, self.n[ix], self.ptr[ix], [self.ids[i] for i in ix]
+        part.episodes, part.steps = len(ix), int((part.n - 1).sum())
+        return part
+
+    def holdout(self, split):
+        train, hold = split.ids(self.all_ids)
+        pick = lambda keep: self.subset(np.array([i for i, e in enumerate(self.ids) if e in keep]))
+        return pick(set(train)), pick(set(hold))
 
 class DreamerAgent(Agent):
     kind = "dreamer"
@@ -548,6 +560,17 @@ class DreamerAgent(Agent):
             self.mix = frac > 0.0
             if self.bc_lr > 0.0:
                 self.bc_opt = torch.optim.Adam(self.model.actor.parameters(), lr=self.bc_lr)
+        if spec.get("warmstart"):
+            self.load_warmstart(spec["warmstart"])
+
+    def load_warmstart(self, path):
+        ckpt = self.read_checkpoint(path)
+        try:
+            self.model.load_state_dict(ckpt["model"])
+        except RuntimeError as e:
+            raise ValueError(f"dreamer warmstart {path} does not match the model: {str(e)[:300]}") from e
+        if self.spec.get("warmstart_opt"):
+            self.opt.load_state_dict(ckpt["optimizer"])
 
     def policy_state(self):
         return {k: v for k, v in self.model.state_dict().items() if k.split(".")[0] in DREAMER_POLICY_KEYS}
@@ -598,17 +621,28 @@ class DreamerAgent(Agent):
         env, exp = self.replay.sample(B - self.n_expert, T, self.rng), self.expert.sample(self.n_expert, T, self.rng)
         return {k: np.concatenate([env[k], exp[k]]) for k in env}
 
-    def bc_step(self, batch) -> dict:
+    def bc_forward(self, rows):
         m = self.model
-        rows = {k: batch[k][-self.n_expert:] for k in ("obs", "act", "first")}
         with m.amp():
             with torch.no_grad():
                 deter, stoch, _, _ = m.rssm.observe(m.enc(rows["obs"]), rows["act"], rows["first"][..., 0], None, True, Noise())
                 feat = m.feat(deter, stoch)
             logp = m.actor_dist(feat).logp.float()
         valid = rows["act"].sum(-1)
-        loss = -((rows["act"] * logp).sum(-1) * valid).sum() / valid.sum().clamp(min=1.0)
-        params = list(m.actor.parameters())
+        count = valid.sum().clamp(min=1.0)
+        loss = -((rows["act"] * logp).sum(-1) * valid).sum() / count
+        acc = ((logp.argmax(-1) == rows["act"].argmax(-1)).float() * valid).sum() / count
+        return loss, acc
+
+    def bc_eval(self, batch) -> dict:
+        with torch.no_grad():
+            loss, acc = self.bc_forward({k: batch[k] for k in ("obs", "act", "first")})
+        return {"bc_loss": float(loss), "bc_acc": float(acc)}
+
+    def bc_step(self, batch, n: int = None) -> dict:
+        rows = {k: batch[k][-(n or self.n_expert):] for k in ("obs", "act", "first")}
+        loss, acc = self.bc_forward(rows)
+        params = list(self.model.actor.parameters())
         grads = torch.autograd.grad(loss, params)
         saved = [p.grad for p in params]
         for p, g in zip(params, grads):
@@ -618,7 +652,6 @@ class DreamerAgent(Agent):
             self.bc_opt.step()
         for p, g in zip(params, saved):
             p.grad = g
-        acc = ((logp.argmax(-1) == rows["act"].argmax(-1)).float() * valid).sum() / valid.sum().clamp(min=1.0)
         return {"bc_loss": float(loss.detach()), "bc_acc": float(acc)}
 
     def update(self, rollouts: list) -> dict:
@@ -658,8 +691,8 @@ class ExpertDataset(Dataset):
         return {'obs': torch.from_numpy(self.obs[idx]).float(), 'feat': torch.from_numpy(self.feat[idx]).float(), 'action': torch.tensor(self.actions[idx]).long()}
 
 class BCWarmstart:
-    def __init__(self, spec: dict, source, save_path, epochs: int = 20, batch_size: int = 512, lr: float = 1e-3, log=None):
-        self.spec, self.source, self.save_path, self.log = spec, source, save_path, log
+    def __init__(self, spec: dict, source, save_path, epochs: int = 20, batch_size: int = 512, lr: float = 1e-3, log=None, split=None):
+        self.spec, self.source, self.save_path, self.log, self.split = spec, source, save_path, log, split
         self.epochs, self.batch_size, self.lr = epochs, batch_size, lr
         self.device = torch.device(spec["device"])
 
@@ -682,7 +715,8 @@ class BCWarmstart:
         return loss_sum / total, correct / total * 100
 
     def run(self):
-        dataset = ExpertDataset(self.source)
+        table = read_table(self.source)
+        dataset = ExpertDataset(self.split.table(table)[0] if self.split else table)
         n_train = int(len(dataset) * 0.9)
         train_set, val_set = torch.utils.data.random_split(dataset, [n_train, len(dataset) - n_train])
         train_loader = DataLoader(train_set, batch_size=self.batch_size, shuffle=True, num_workers=0)
@@ -704,12 +738,9 @@ class BCWarmstart:
         return model, val_acc
 
 class ExpertAccuracy:
-    def __init__(self, agent: Agent, source, holdout: float = 0.1):
-        table = read_table(source)
-        ids = sorted(set(table["episode_id"].to_pylist()))
-        keep = ids[len(ids) - max(1, math.ceil(len(ids) * holdout)):]
-        self.agent, self.keep = agent, keep
-        self.table = table.filter(pc.is_in(table["episode_id"], value_set=pa.array(keep, type=table["episode_id"].type)))
+    def __init__(self, agent: Agent, source, split):
+        self.agent, self.table = agent, split.table(read_table(source))[1]
+        self.keep = sorted(set(self.table["episode_id"].to_pylist()))
 
     def run(self) -> dict:
         self.agent.model.eval()
@@ -742,6 +773,65 @@ class ExpertAccuracy:
                 correct += ((logp.argmax(-1) == rows["act"].argmax(-1)).float() * valid).sum().item()
                 total += int(valid.sum().item())
         return loss, correct, total
+
+class DreamerPretrain:
+    WM_KEYS = ("dyn", "rep", "recon", "rew", "con")
+
+    def __init__(self, agent, cfg: dict, save_path, split, extra: dict = None, log=None):
+        self.agent, self.cfg, self.save_path, self.split, self.extra, self.log = agent, cfg, save_path, split, extra or {}, log
+        if cfg["ac_mode"] not in ("bc", "bc+ac"):
+            raise ValueError(f"dreamer_pretrain.ac_mode must be 'bc' or 'bc+ac', got {cfg['ac_mode']!r}")
+        if agent.bc_opt is None or agent.expert is None:
+            raise ValueError("dreamer_pretrain needs paths.expert and dreamer.bc_lr > 0")
+        self.train, self.val = agent.expert.holdout(split)
+        self.rng, self.step, self.acc = np.random.default_rng(cfg["seed"]), 0, {}
+
+    def batch(self, replay, rng):
+        a = self.agent
+        return {k: torch.as_tensor(v, device=a.device) for k, v in replay.sample(a.spec["batch"], a.spec["T"], rng).items()}
+
+    def tally(self, out: dict):
+        for k, v in out.items():
+            if getattr(v, "ndim", 0) == 0:
+                self.acc.setdefault(k, []).append(float(v))
+
+    def validate(self) -> dict:
+        a, rng, rows = self.agent, np.random.default_rng(self.cfg["seed"] + 1), []
+        for _ in range(self.cfg["val_batches"]):
+            b = self.batch(self.val, rng)
+            with torch.no_grad():
+                out = a.model.learn_loss(b)[1]
+            rows.append({**{k: float(out[k]) for k in self.WM_KEYS}, **a.bc_eval(b)})
+        return {f"val_{k}": float(np.mean([r[k] for r in rows])) for k in rows[0]}
+
+    def emit(self, phase: str):
+        row = {"phase": phase, "step": self.step, **{f"train_{k}": float(np.mean(v)) for k, v in self.acc.items() if k in self.WM_KEYS + ("bc_loss", "bc_acc")}, **self.validate()}
+        self.acc = {}
+        if self.log:
+            self.log(row)
+        return row
+
+    def tick(self, phase: str, n: int, fn):
+        for i in range(1, n + 1):
+            self.step += 1
+            self.tally(fn(self.batch(self.train, self.rng)))
+            if i % self.cfg["log_every"] == 0 or i == n:
+                self.last = self.emit(phase)
+
+    def wm_step(self, b) -> dict:
+        return self.agent.model.learn(b) or {}
+
+    def ac_step(self, b) -> dict:
+        out = self.agent.model.update(b) or {} if self.cfg["ac_mode"] == "bc+ac" else {}
+        return {**out, **self.agent.bc_step(b, self.agent.spec["batch"])}
+
+    def run(self) -> dict:
+        self.last = self.emit("init")
+        self.tick("wm", self.cfg["wm_steps"], self.wm_step)
+        self.tick("ac", self.cfg["ac_steps"], self.ac_step)
+        self.agent.save(self.save_path, {"updates": self.step, "total_steps": 0, "total_matches": 0, "wall_s": 0.0, "rating_mu": 25.0, "rating_sigma": 8.333, "pretrain": {**self.cfg, **self.extra}})
+        return self.last
+
 
 AGENTS = {"impala": ImpalaAgent, "dreamer": DreamerAgent}
 
