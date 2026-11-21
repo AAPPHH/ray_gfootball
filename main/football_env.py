@@ -209,11 +209,9 @@ class FootballEnv:
 
     def _views(self, raw):
         if self.right > 0:
-            if isinstance(raw, list) and len(raw) == 2:
-                own, opp = raw_obs(raw[0]), raw_obs(raw[1])
-            else:
-                own = raw_obs(raw)
-                opp = own.copy()
+            if len(raw) != 2:
+                raise ValueError(f"expected 2 agent observations, got {len(raw)}")
+            own, opp = raw_obs(raw[0]), raw_obs(raw[1])
             return own, FeatureEngineer.extract(own), opp, FeatureEngineer.extract(opp)
         own = raw_obs(raw)
         return own, FeatureEngineer.extract(own), None, None

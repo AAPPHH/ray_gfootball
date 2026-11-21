@@ -120,6 +120,28 @@ class Interface(unittest.TestCase):
             tr.ray, lg.ray, tr.SelfPlayWorker = old
 
 
+class SelfPlayPerspective(unittest.TestCase):
+    def test_right_view_is_mirrored_left_view(self):
+        env = fe.FootballEnv(fe.SELFPLAY_ENV, 1, 1)
+        try:
+            own, _, opp, _ = env.reset()
+            for _ in range(5):
+                own, _, opp, _, _, _ = env.step([0, 0])
+        finally:
+            env.close()
+        self.assertFalse(np.array_equal(own, opp))
+        self.assertAlmostEqual(float(own[88]), -float(opp[88]), places=3)
+
+    def test_snapshot_opponent_acts_on_its_own_view(self):
+        spec = small_spec("impala", 40)
+        core = lg.SelfPlayCore(0, spec, 40, 4)
+        core.collect((fe.SELFPLAY_ENV, 1, 1), "snapshot", ag.make_agent(spec).weights())
+        self.assertIsNotNone(core.opponent_agent)
+        self.assertAlmostEqual(float(core.obs[88]), -float(core.opp_obs[88]), places=3)
+        self.assertFalse(np.array_equal(core.opp_obs, core.obs))
+        core.close()
+
+
 class TryConfig(unittest.TestCase):
     def test_cpu_try_replay_is_small_and_needs_at_most_eight_cpus(self):
         cfg = tr.deep_merge(copy.deepcopy(tr.CONFIG), copy.deepcopy(tr.CPU_TRY))
