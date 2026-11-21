@@ -134,8 +134,11 @@ DGX_D8.update({"preset": "DGX_D8", "paths": {"warmstart": D3_CKPT, "expert": Non
 D8_CKPT = str(ROOT / "lake" / "runs" / "dreamer_DGX_D8_20261121_161407" / "checkpoints" / "ckpt_150.pt")
 DGX_D9 = copy.deepcopy(DGX_D8)
 DGX_D9.update({"preset": "DGX_D9", "paths": {"warmstart": D8_CKPT, "expert": None}, "learner": {**DGX_D8["learner"], "bot_floor": 0.5, "latest_snapshot_prob": 0.3}})
+D8_CKPT2 = str(ROOT / "lake" / "runs" / "dreamer_DGX_D8_20261121_161407" / "checkpoints" / "ckpt_350.pt")
+DGX_D10 = copy.deepcopy(DGX_D8)
+DGX_D10.update({"preset": "DGX_D10", "paths": {"warmstart": D8_CKPT2, "expert": None}, "dreamer": {**DGX_D8["dreamer"], "train_ratio": 64}})
 RUNS = {"CPU_TRY": CPU_TRY, "GPU_E0": GPU_E0, "GPU_D0": GPU_D0, "DGX_EXPERT": DGX_EXPERT, "DGX_BC": DGX_BC, "DGX_E1": DGX_E1, "DGX_D1": DGX_D1, "DGX_D2": DGX_D2,
-        "DGX_D3": DGX_D3, "DGX_D4": DGX_D4, "DGX_D5": DGX_D5, "DGX_EVAL": DGX_EVAL, "DGX_EXPACC": DGX_EXPACC, "DGX_DP": DGX_DP, "DGX_D6": DGX_D6, "DGX_D7": DGX_D7, "DGX_D8": DGX_D8, "DGX_D9": DGX_D9}
+        "DGX_D3": DGX_D3, "DGX_D4": DGX_D4, "DGX_D5": DGX_D5, "DGX_EVAL": DGX_EVAL, "DGX_EXPACC": DGX_EXPACC, "DGX_DP": DGX_DP, "DGX_D6": DGX_D6, "DGX_D7": DGX_D7, "DGX_D8": DGX_D8, "DGX_D9": DGX_D9, "DGX_D10": DGX_D10}
 
 def deep_merge(base: dict, over: dict) -> dict:
     for k, v in over.items():
