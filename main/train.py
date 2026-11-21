@@ -109,6 +109,7 @@ DGX_D3 = copy.deepcopy(DGX_D1)
 DGX_D3.update({"preset": "DGX_D3", "dreamer": {**DGX_D1["dreamer"], "batch": 64, "model": {**DGX_D1["dreamer"]["model"], **FAST}}})
 DGX_D4 = copy.deepcopy(DGX_D2)
 DGX_D4.update({"preset": "DGX_D4", "dreamer": {**DGX_D2["dreamer"], "batch": 64, "model": {**DGX_D2["dreamer"]["model"], **FAST}}})
+# D5 expert rewards are recomputed from obs as scoring only (+1 goal, -1 conceded); checkpoint rewards are not in the expert data
 DGX_D5 = copy.deepcopy(DGX_D3)
 DGX_D5.update({"preset": "DGX_D5", "paths": {"warmstart": None, "expert": "lake:expert"},
                "dreamer": {**DGX_D3["dreamer"], "expert_frac": 0.25, "bc_lr": 1e-4, "log_keys": CONFIG["dreamer"]["log_keys"] + ["bc_loss", "bc_acc"]}})
