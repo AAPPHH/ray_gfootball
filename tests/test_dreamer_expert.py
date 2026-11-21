@@ -129,7 +129,7 @@ class DreamerExpert(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "need paths.expert"):
             ag.make_agent(tr.agent_spec(cfg), learner=True)
         cfg["paths"]["warmstart"] = "lake:bc"
-        with self.assertRaisesRegex(ValueError, "no warmstart"):
+        with self.assertRaisesRegex(ValueError, "dreamer_pretrain"):
             tr.agent_spec(cfg)
         cfg = make_cfg(self.lake)
         cfg["paths"]["expert"] = "lake:expert"

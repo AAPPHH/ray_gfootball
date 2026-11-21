@@ -9,8 +9,8 @@ import numpy as np
 import torch
 import ray
 import deep_rl_architectures
-from agents import VTRACE, BCWarmstart, make_agent
-from football_env import GameLake, generate_expert
+from agents import VTRACE, BCWarmstart, DreamerPretrain, make_agent
+from football_env import GameLake, generate_expert, is_ref, split_ref
 from league import TS_ENV, EvalRunner, PureLeague, SelfPlayWorker, StickyDispatcher
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +52,7 @@ CONFIG = {
             "trunc_decay": 0.99, "ens_boot": 0.8, "ens_graph": False,
         },
     ),
+    "dreamer_pretrain": {"wm_steps": 20000, "ac_steps": 5000, "ac_mode": "bc", "val_episodes": 6, "val_batches": 8, "bc_lr": 1e-3, "log_every": 100, "seed": 0},
     "eval": {"every": 50, "greedy": False, "games": 50, "bots": ["bot_easy", "bot_medium", "bot_hard"], "torch_threads": 1,
              "actor": {"num_cpus": 1, "num_gpus": 0, "memory": 2 * GIB}},
     "expert_gen": {
@@ -112,8 +113,13 @@ DGX_D4.update({"preset": "DGX_D4", "dreamer": {**DGX_D2["dreamer"], "batch": 64,
 DGX_D5 = copy.deepcopy(DGX_D3)
 DGX_D5.update({"preset": "DGX_D5", "paths": {"warmstart": None, "expert": "lake:expert"},
                "dreamer": {**DGX_D3["dreamer"], "expert_frac": 0.25, "bc_lr": 1e-4, "log_keys": CONFIG["dreamer"]["log_keys"] + ["bc_loss", "bc_acc"]}})
+DGX_DP = copy.deepcopy(DGX_D3)
+DGX_DP.update({"preset": "DGX_DP", "mode": "dreamer_pretrain", "paths": {"warmstart": None, "expert": "lake:expert"},
+               "dreamer_pretrain": {"wm_steps": 20000, "ac_steps": 5000, "ac_mode": "bc+ac", "val_episodes": 6}})
+DGX_D6 = copy.deepcopy(DGX_D5)
+DGX_D6.update({"preset": "DGX_D6", "paths": {**DGX_D5["paths"], "warmstart": "lake:dreamer_pretrain"}})
 RUNS = {"CPU_TRY": CPU_TRY, "GPU_E0": GPU_E0, "GPU_D0": GPU_D0, "DGX_EXPERT": DGX_EXPERT, "DGX_BC": DGX_BC, "DGX_E1": DGX_E1, "DGX_D1": DGX_D1, "DGX_D2": DGX_D2,
-        "DGX_D3": DGX_D3, "DGX_D4": DGX_D4, "DGX_D5": DGX_D5}
+        "DGX_D3": DGX_D3, "DGX_D4": DGX_D4, "DGX_D5": DGX_D5, "DGX_DP": DGX_DP, "DGX_D6": DGX_D6}
 
 def deep_merge(base: dict, over: dict) -> dict:
     for k, v in over.items():
@@ -123,13 +129,14 @@ def deep_merge(base: dict, over: dict) -> dict:
 def agent_spec(cfg: dict, resolve: bool = True, resumed: bool = False, pinned: dict = None) -> dict:
     kind, l = cfg["agent"], cfg["learner"]
     spec = {"agent": kind, **copy.deepcopy(cfg[kind]), **{k: l[k] for k in ("rollout_len", "batch_size", "goal_traj_len", "num_workers")}}
-    if kind == "dreamer" and resolve and cfg["paths"]["warmstart"]:
-        raise ValueError(f"dreamer has no warmstart, set paths.warmstart to None (got {cfg['paths']['warmstart']!r})")
-    if kind == "dreamer" and resolve and cfg["paths"]["expert"]:
+    warm = cfg["paths"]["warmstart"]
+    if kind == "dreamer" and resolve and warm and is_ref(warm) and split_ref(warm)[0] != "dreamer_pretrain":
+        raise ValueError(f"dreamer warmstart must be 'lake:dreamer_pretrain[@run_id]' or a checkpoint file (got {warm!r})")
+    if kind == "dreamer" and resolve and (warm or cfg["paths"]["expert"]):
         src = GameLake(cfg["lake"]).sources(cfg, resumed, pinned)
-        if not src["expert"]:
+        if cfg["paths"]["expert"] and not src["expert"]:
             raise FileNotFoundError(f"expert data {cfg['paths']['expert']} is not pinned in the resumed run")
-        spec.update(sources=src, expert=src["expert"]["path"])
+        spec.update(sources=src, expert=src["expert"] and src["expert"]["path"], warmstart=src["warmstart"] and src["warmstart"]["path"])
     if kind == "impala" and resolve:
         src = GameLake(cfg["lake"]).sources(cfg, resumed, pinned)
         spec.update(sources=src, **{k: v["path"] if v else None for k, v in src.items()})
@@ -335,10 +342,12 @@ class LeagueTrainer:
             ray.kill(w)
 
 def run(overrides: dict = None):
-    base = copy.deepcopy(CONFIG)
-    if (overrides or {}).get("agent", base["agent"]) == "dreamer":
+    base, overrides = copy.deepcopy(CONFIG), dict(overrides or {})
+    if overrides.get("mode") == "dreamer_pretrain":
+        overrides = {"agent": "dreamer", **overrides}
+    if overrides.get("agent", base["agent"]) == "dreamer":
         base["paths"] = {"warmstart": None, "expert": None}
-    cfg = deep_merge(base, overrides or {})
+    cfg = deep_merge(base, overrides)
     torch.set_num_threads(cfg["learner"]["driver_threads"])
     store = GameLake(cfg["lake"])
     if cfg["mode"] == "bc":
@@ -348,6 +357,16 @@ def run(overrides: dict = None):
         with store.open({**cfg, "agent": "impala"}, "bc", streams=("metrics",)) as run:
             run.update_meta(dataset={k: data.get(k) for k in ("ref", "name", "version", "path")})
             BCWarmstart(agent_spec({**cfg, "agent": "impala"}, resolve=False), data["path"], run.ckpt_path("final"), log=lambda row: run.log("metrics", row), **cfg["bc"]).run()
+            run.flush()
+        return
+    if cfg["mode"] == "dreamer_pretrain":
+        pre = cfg["dreamer_pretrain"]
+        cfg["dreamer"].update(bc_lr=pre["bc_lr"], expert_frac=0.0)
+        cfg["learner"]["num_workers"], cfg["dreamer"]["replay_cap"] = 1, 1
+        with store.open(cfg, "dreamer_pretrain", streams=("metrics",)) as run:
+            spec = agent_spec(cfg)
+            run.update_meta(dataset=spec["sources"]["expert"])
+            DreamerPretrain(make_agent(spec, learner=True), pre, run.ckpt_path("final"), {"dataset": spec["sources"]["expert"]}, log=lambda row: run.log("metrics", row)).run()
             run.flush()
         return
     if cfg["mode"] == "gen_expert":

@@ -357,7 +357,7 @@ class FailFast(Patched):
             t.close()
         cfg = short_cfg("dreamer", lake)
         cfg["paths"].update(warmstart="/nonexistent/w.pt", expert="/nonexistent/e.parquet")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(FileNotFoundError):
             tr.LeagueTrainer(cfg)
 
     def test_dreamer_default_paths_are_off(self):
