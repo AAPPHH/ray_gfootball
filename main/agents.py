@@ -483,6 +483,19 @@ class ImpalaAgent(Agent):
     opt = property(lambda self: self.optimizer)
 
 class DreamerExpertReplay(Replay):
+    @staticmethod
+    def goal_rewards(obs: np.ndarray) -> np.ndarray:
+        centre = np.linalg.norm(obs[:, 88:90], axis=1) < 0.02
+        rew = np.zeros(len(obs), np.float32)
+        last = -30
+        for t in np.where(centre[1:] & ~centre[:-1])[0] + 1:
+            if t <= 5 or abs(t - GAME_STEPS // 2) <= 3 or t - last <= 30:
+                continue
+            bx = obs[max(t - 10, 0):t, 88]
+            rew[t] = 1.0 if bx.max() > 0.9 else -1.0 if bx.min() < -0.9 else 0.0
+            last = t
+        return rew
+
     def __init__(self, source, T: int):
         df = read_table(source).to_pandas().sort_values(["episode_id", "step"], kind="stable").reset_index(drop=True)
         eps = [ix for ix in df.groupby("episode_id", sort=True).indices.values() if len(ix) + 1 >= T]
@@ -496,16 +509,16 @@ class DreamerExpertReplay(Replay):
             obs = np.stack([np.frombuffer(b, dtype=np.float32) for b in part["obs"]])
             if obs.shape[1] != OBS_DIM:
                 raise ValueError(f"expert obs width {obs.shape[1]} != {OBS_DIM}")
-            feat = np.stack([FeatureEngineer.extract(o, a) for o, a in zip(obs, part["active"].values.astype(np.int64))])
+            feat = FeatureEngineer.extract(obs, part["active"].values.astype(np.int64))
             n = len(ix)
             d = self.data
             d["obs"][e, :n] = np.concatenate([obs, feat], axis=1)
             d["obs"][e, n] = d["obs"][e, n - 1]
             d["act"][e, np.arange(n), part["action"].values.astype(np.int64)] = 1.0
-            d["rew"][e, 1:n + 1, 0] = part["reward"].values.astype(np.float32)
+            d["rew"][e, :n, 0] = self.goal_rewards(obs)
             d["first"][e, 0] = 1.0
             d["term"][e, n] = float(n < GAME_STEPS)
-            self.n[e], self.steps = n + 1, self.steps + n
+            self.n[e], self.ptr[e], self.steps = n + 1, (n + 1) % self.cap, self.steps + n
 
 
 class DreamerAgent(Agent):

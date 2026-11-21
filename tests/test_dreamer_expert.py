@@ -29,6 +29,14 @@ def synthetic_table():
     for ep, n in enumerate(EPISODES):
         for i in range(n):
             obs = rng.random(fe.OBS_DIM).astype(np.float32)
+            if ep == 0 and 5 <= i <= 14:
+                obs[88] = 0.95
+            if ep == 0 and i == 15:
+                obs[88:90] = 0.0
+            if ep == 1 and 2 <= i <= 11:
+                obs[88] = -0.95
+            if ep == 1 and i == 12:
+                obs[88:90] = 0.0
             for k, v in zip(ExpertGenerator.COLUMNS, (obs.tobytes(), int(rng.integers(fe.NUM_ACTIONS)), float(i == n - 1), int(np.argmax(obs[97:108])), ep, i, 1)):
                 rows[k].append(v)
     return ExpertGenerator.table([{"rows": list(zip(*[rows[k] for k in ExpertGenerator.COLUMNS[:6]])), "goals_for": 1}])
@@ -65,7 +73,11 @@ class DreamerExpert(unittest.TestCase):
         self.assertEqual(d["obs"].shape[-1], fe.OBS_DIM + fe.FEATURE_DIM)
         self.assertTrue(np.allclose(d["act"][0, :30].sum(-1), 1.0) and d["act"][0, 30].sum() == 0)
         self.assertEqual((d["first"][0, 0, 0], d["first"][0, 1, 0], d["term"][0, 30, 0], d["term"][0, 29, 0]), (1.0, 0.0, 1.0, 0.0))
-        self.assertEqual((d["rew"][0, 0, 0], d["rew"][0, 30, 0], d["rew"][0, 29, 0]), (0.0, 1.0, 0.0))
+        self.assertEqual(np.flatnonzero(d["rew"][0, :, 0]).tolist(), [15])
+        self.assertEqual(d["rew"][0, 15, 0], 1.0)
+        self.assertEqual(np.flatnonzero(d["rew"][1, :, 0]).tolist(), [12])
+        self.assertEqual(d["rew"][1, 12, 0], -1.0)
+        self.assertEqual(e.ptr.tolist(), [31 % e.cap, 21 % e.cap])
         self.assertTrue(np.allclose(d["obs"][0, 30], d["obs"][0, 29]))
         raw = np.frombuffer(synthetic_table().column("obs")[0].as_py(), dtype=np.float32)
         self.assertTrue(np.allclose(d["obs"][0, 0, :fe.OBS_DIM], raw))
@@ -84,11 +96,17 @@ class DreamerExpert(unittest.TestCase):
         self.assertEqual(env_only.sample()["obs"].shape, b["obs"].shape)
         a2 = self.agent(expert_frac=0.5)
         self.fill(a2)
-        pool = a2.expert.data["obs"].reshape(-1, a2.O)
+        pool = np.concatenate([a2.expert.data["obs"][i, :a2.expert.n[i]] for i in range(2)])
         for _ in range(5):
             tail = a2.sample()["obs"][-2:, 0]
             self.assertTrue(all((np.abs(pool - t).max(1) < 1e-6).any() for t in tail))
         self.assertEqual(a2.n_expert, 2)
+
+    def test_short_episode_never_samples_padding(self):
+        e = self.agent(expert_frac=0.25).expert
+        for _ in range(20):
+            b = e.sample(32, 8, np.random.default_rng(_))
+            self.assertTrue((np.abs(b["obs"]).sum(-1) > 0).all())
 
     def test_updates_with_mix_and_bc_are_finite(self):
         a = self.agent(expert_frac=0.25, bc_lr=1e-3)
