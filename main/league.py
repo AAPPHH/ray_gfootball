@@ -619,6 +619,33 @@ class EvalRunner:
             except Exception:
                 pass
 
+class CheckpointEvaluator:
+    def __init__(self, spec: dict, cfg: dict, actor: dict, rollout_len: int, threads: int = 1):
+        invalid = [b for b in cfg["bots"] if b not in BUILTIN_BOTS]
+        if invalid:
+            raise ValueError(f"eval_ckpt.bots {invalid} not allowed, only built-in bots {list(BUILTIN_BOTS)}")
+        self.cfg = cfg
+        per_bot = max(1, cfg["workers"] // len(cfg["bots"]))
+        self.plan = [(bot, [g for g in self.split(cfg["games"], per_bot) if g]) for bot in cfg["bots"]]
+        self.actors = [[Evaluator.options(**actor).remote(spec, rollout_len, threads, cfg["greedy"]) for _ in chunks] for _, chunks in self.plan]
+
+    @staticmethod
+    def split(games: int, parts: int) -> List[int]:
+        return [games // parts + (i < games % parts) for i in range(parts)]
+
+    def run(self, weights: dict) -> dict:
+        shared = ray.put(weights)
+        try:
+            refs = {bot: [a.evaluate.remote(shared, bot, g) for a, g in zip(actors, chunks)] for (bot, chunks), actors in zip(self.plan, self.actors)}
+            return {bot: summarize_games([e for part in ray.get(rs) for e in part]) for bot, rs in refs.items()}
+        finally:
+            for actors in self.actors:
+                for a in actors:
+                    try:
+                        ray.kill(a)
+                    except Exception:
+                        pass
+
 class StickyDispatcher:
     def __init__(self, league: PureLeague, eval_bots: List[str], eval_period: int = 50):
         self.league, self.eval_bots, self.eval_period = league, eval_bots, eval_period

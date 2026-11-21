@@ -3,6 +3,8 @@ import time
 from pathlib import Path
 from typing import Optional
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -697,6 +699,46 @@ class BCWarmstart:
                 torch.save({'model': model.state_dict(), 'val_acc': val_acc, 'epoch': epoch + 1}, self.save_path)
         print(f"best val acc {best:.1f}% saved to {self.save_path}")
         return model, val_acc
+
+class ExpertAccuracy:
+    def __init__(self, agent: Agent, source, holdout: float = 0.1):
+        table = read_table(source)
+        ids = sorted(set(table["episode_id"].to_pylist()))
+        keep = ids[len(ids) - max(1, math.ceil(len(ids) * holdout)):]
+        self.agent, self.keep = agent, keep
+        self.table = table.filter(pc.is_in(table["episode_id"], value_set=pa.array(keep, type=table["episode_id"].type)))
+
+    def run(self) -> dict:
+        self.agent.model.eval()
+        loss, correct, total = getattr(self, f"_{self.agent.kind}")()
+        return {"agent": self.agent.kind, "episodes": len(self.keep), "n": total, "top1": 100.0 * correct / max(total, 1), "ce": loss / max(total, 1)}
+
+    def _impala(self):
+        data, loss, correct = ExpertDataset(self.table), 0.0, 0
+        with torch.no_grad():
+            for i in range(0, len(data), 2048):
+                sl = slice(i, i + 2048)
+                logits, _, _ = self.agent.model(torch.from_numpy(data.obs[sl]).float(), torch.from_numpy(data.feat[sl]).float())
+                act = torch.from_numpy(data.actions[sl])
+                loss += F.cross_entropy(logits, act, reduction="sum").item()
+                correct += (logits.argmax(-1) == act).sum().item()
+        return loss, correct, len(data)
+
+    def _dreamer(self):
+        m, replay = self.agent.model, DreamerExpertReplay(self.table, 2)
+        loss, correct, total = 0.0, 0, 0
+        with torch.no_grad():
+            for e in range(replay.episodes):
+                n = int(replay.n[e])
+                rows = {k: torch.as_tensor(replay.data[k][e:e + 1, :n]) for k in ("obs", "act", "first")}
+                with m.amp():
+                    deter, stoch, _, _ = m.rssm.observe(m.enc(rows["obs"]), rows["act"], rows["first"][..., 0], None, True, Noise())
+                    logp = m.actor_dist(m.feat(deter, stoch)).logp.float()
+                valid = rows["act"].sum(-1)
+                loss -= ((rows["act"] * logp).sum(-1) * valid).sum().item()
+                correct += ((logp.argmax(-1) == rows["act"].argmax(-1)).float() * valid).sum().item()
+                total += int(valid.sum().item())
+        return loss, correct, total
 
 AGENTS = {"impala": ImpalaAgent, "dreamer": DreamerAgent}
 

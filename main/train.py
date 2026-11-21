@@ -9,9 +9,9 @@ import numpy as np
 import torch
 import ray
 import deep_rl_architectures
-from agents import VTRACE, BCWarmstart, make_agent
-from football_env import GameLake, generate_expert
-from league import TS_ENV, EvalRunner, PureLeague, SelfPlayWorker, StickyDispatcher
+from agents import DREAMER_POLICY_KEYS, VTRACE, BCWarmstart, ExpertAccuracy, make_agent
+from football_env import GameLake, generate_expert, is_ref, split_ref
+from league import TS_ENV, CheckpointEvaluator, EvalRunner, PureLeague, SelfPlayWorker, StickyDispatcher
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -59,6 +59,8 @@ CONFIG = {
         "ray_worker": {"num_cpus": 1, "num_gpus": 0, "memory": 2 * GIB},
         "teacher": {"deadzone": 0.01, "own_ball_dist": 0.03, "shot_dist": 0.3, "shot_x": 0.7, "shot_y": 0.2, "press_dist": 0.1, "pass_dist": 0.4, "slide_dist": 0.05, "slide_cooldown": 60, "sprint_dist": 0.25},
     },
+    "eval_ckpt": {"ckpt": None, "bots": ["bot_easy", "bot_medium", "bot_hard"], "games": 30, "greedy": False, "workers": 12, "model": None},
+    "expert_acc": {"ckpt": None, "dataset": "lake:expert", "holdout": 0.1, "model": None},
     "bc": {"epochs": 20, "batch_size": 512, "lr": 1e-3},
     "train_seconds": 24 * 3600,
     "log_every": 10,
@@ -112,8 +114,11 @@ DGX_D4.update({"preset": "DGX_D4", "dreamer": {**DGX_D2["dreamer"], "batch": 64,
 DGX_D5 = copy.deepcopy(DGX_D3)
 DGX_D5.update({"preset": "DGX_D5", "paths": {"warmstart": None, "expert": "lake:expert"},
                "dreamer": {**DGX_D3["dreamer"], "expert_frac": 0.25, "bc_lr": 1e-4, "log_keys": CONFIG["dreamer"]["log_keys"] + ["bc_loss", "bc_acc"]}})
+DGX_EVAL = {"mode": "eval_ckpt", "preset": "DGX_EVAL", "ray": {"worker": dict(DGX_CPU)}, "eval": {"actor": dict(DGX_CPU)},
+            "eval_ckpt": {"bots": ["bot_easy", "bot_medium", "bot_hard"], "games": 30, "greedy": False, "workers": 12}}
+DGX_EXPACC = {"mode": "expert_acc", "preset": "DGX_EXPACC", "expert_acc": {"dataset": "lake:expert", "holdout": 0.1}}
 RUNS = {"CPU_TRY": CPU_TRY, "GPU_E0": GPU_E0, "GPU_D0": GPU_D0, "DGX_EXPERT": DGX_EXPERT, "DGX_BC": DGX_BC, "DGX_E1": DGX_E1, "DGX_D1": DGX_D1, "DGX_D2": DGX_D2,
-        "DGX_D3": DGX_D3, "DGX_D4": DGX_D4, "DGX_D5": DGX_D5}
+        "DGX_D3": DGX_D3, "DGX_D4": DGX_D4, "DGX_D5": DGX_D5, "DGX_EVAL": DGX_EVAL, "DGX_EXPACC": DGX_EXPACC}
 
 def deep_merge(base: dict, over: dict) -> dict:
     for k, v in over.items():
@@ -134,6 +139,41 @@ def agent_spec(cfg: dict, resolve: bool = True, resumed: bool = False, pinned: d
         src = GameLake(cfg["lake"]).sources(cfg, resumed, pinned)
         spec.update(sources=src, **{k: v["path"] if v else None for k, v in src.items()})
     return spec
+
+class CheckpointSource:
+    def __init__(self, store: GameLake, ref):
+        if not ref:
+            raise ValueError("checkpoint missing, set ckpt to a file path, 'lake:<run_id>' or 'lake:<run_id>@<file>'")
+        self.ref, self.run_id = ref, None
+        if is_ref(ref):
+            self.run_id, file = split_ref(ref)
+            if not (store.lake.run_dir(self.run_id) / "run_meta.json").is_file():
+                raise FileNotFoundError(f"checkpoint {ref}: run {self.run_id} not found in {store.root}")
+            self.path = store.lake.run_dir(self.run_id) / "checkpoints" / (file or "final.pt")
+        else:
+            self.path = Path(ref)
+            if (self.path.parent.parent / "run_meta.json").is_file():
+                self.run_id = self.path.parent.parent.name
+        if not self.path.is_file():
+            raise FileNotFoundError(f"checkpoint {ref}: {self.path} not found")
+        self.state = torch.load(self.path, map_location="cpu", weights_only=False)
+        self.kind = self.state.get("agent", "impala")
+        self.meta = store.meta(self.run_id) if self.run_id else {}
+
+    def spec(self, cfg: dict, model: dict = None) -> dict:
+        base = deep_merge(copy.deepcopy(CONFIG), {"lake": cfg["lake"], **copy.deepcopy(self.meta.get("config") or {}), "agent": self.kind})
+        if model:
+            base[self.kind] = deep_merge(base[self.kind], {"model": model} if self.kind == "dreamer" else model)
+        return agent_spec(base, resolve=False)
+
+    def agent(self, cfg: dict, model: dict = None):
+        agent = make_agent(self.spec(cfg, model))
+        weights = {k: v for k, v in self.state["model"].items() if self.kind != "dreamer" or k.split(".")[0] in DREAMER_POLICY_KEYS}
+        agent.set_weights({k: v.cpu().numpy() for k, v in weights.items()})
+        return agent
+
+    def info(self) -> dict:
+        return {"ref": self.ref, "path": str(self.path), "run_id": self.run_id, "agent": self.kind, "update": self.state.get("updates"), "total_steps": self.state.get("total_steps")}
 
 def ray_init(cfg: dict):
     r = cfg["ray"]
@@ -350,6 +390,42 @@ def run(overrides: dict = None):
             BCWarmstart(agent_spec({**cfg, "agent": "impala"}, resolve=False), data["path"], run.ckpt_path("final"), log=lambda row: run.log("metrics", row), **cfg["bc"]).run()
             run.flush()
         return
+    if cfg["mode"] == "expert_acc":
+        c = cfg["expert_acc"]
+        source = CheckpointSource(store, c["ckpt"])
+        data = store.resolve_dataset(c["dataset"])
+        if data is None:
+            raise ValueError("expert_acc needs expert_acc.dataset (e.g. 'lake:expert')")
+        with store.open({**cfg, "agent": source.kind}, "expert_acc", streams=("metrics",)) as run:
+            run.update_meta(source=source.info(), dataset={k: data.get(k) for k in ("ref", "name", "version", "path")})
+            row = ExpertAccuracy(source.agent(cfg, c["model"]), data["path"], c["holdout"]).run()
+            run.log("metrics", {"update": source.state.get("updates"), **row})
+            run.flush()
+        print(f"expert_acc {source.ref} {row['agent']} top1={row['top1']:.1f}% ce={row['ce']:.4f} n={row['n']} episodes={row['episodes']}")
+        return row
+    if cfg["mode"] == "eval_ckpt":
+        c = cfg["eval_ckpt"]
+        source = CheckpointSource(store, c["ckpt"])
+        agent = source.agent(cfg, c["model"])
+        spec = source.spec(cfg, c["model"])
+        ray_init(cfg)
+        error = free_cpu_error(cfg, c["workers"])
+        if error:
+            ray.shutdown()
+            raise SystemExit(error)
+        start = time.time()
+        try:
+            results = CheckpointEvaluator(spec, c, cfg["eval"]["actor"], cfg["learner"]["rollout_len"], cfg["eval"]["torch_threads"]).run(agent.weights())
+        finally:
+            ray.shutdown()
+        wall = round(time.time() - start, 1)
+        with store.open({**cfg, "agent": source.kind}, "eval", streams=("eval",)) as run:
+            run.update_meta(source=source.info())
+            run.log("eval", [{"update": source.state.get("updates"), "steps": source.state.get("total_steps"), "wall_s": wall, "bot": bot, **r} for bot, r in results.items()])
+            run.flush()
+        for bot, r in results.items():
+            print(f"eval {source.ref} {bot} n={r['n']} {r['win']}/{r['draw']}/{r['loss']} wr={r['win_rate']*100:.0f}% [{r['ci_lo']*100:.0f},{r['ci_hi']*100:.0f}] gd={r['goal_diff']:+.2f}")
+        return results
     if cfg["mode"] == "gen_expert":
         gen = cfg["expert_gen"]
         if gen["workers"] > 0:
