@@ -34,11 +34,13 @@ class Base(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
             p.wait()
-        for pid in self.extra:
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
+        for pid, start in self.extra:
+            cur = Proc.read(pid)
+            if cur and cur.start == start:
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
         self.dir.cleanup()
 
     def spawn(self, code=SLEEP, *args, child=False):
@@ -46,7 +48,7 @@ class Base(unittest.TestCase):
         self.procs.append(p)
         if child:
             cpid = int(p.stdout.readline())
-            self.extra.append(cpid)
+            self.extra.append((cpid, Proc.read(cpid).start))
             time.sleep(0.2)
             return p, cpid
         return p
@@ -272,13 +274,112 @@ class TestLifecycle(Base):
 
     def test_register_cli(self):
         a = self.spawn()
-        src = open(janitor.__file__).read().replace("BASE + '/lake/ray/janitor_registry.jsonl'", repr(self.cfg['registry_file']))
+        orig = open(janitor.__file__).read()
+        src = orig.replace("BASE + '/lake/ray/janitor_registry.jsonl'", repr(self.cfg['registry_file']))
+        self.assertNotEqual(src, orig)
         script = self.dir.name + '/jan.py'
         open(script, 'w').write(src)
         r = subprocess.run([sys.executable, script, 'register', str(a.pid), 'gf_z', 'n1', 'n2'])
         self.assertEqual(r.returncode, 0)
         e = self.entries()[0]
         self.assertEqual((e['pid'], e['job'], e['note']), (a.pid, 'gf_z', 'n1 n2'))
+
+    def cli(self, *args):
+        orig = open(janitor.__file__).read()
+        src = orig.replace("BASE + '/lake/ray/janitor_registry.jsonl'", repr(self.cfg['registry_file']))
+        self.assertNotEqual(src, orig)
+        script = self.dir.name + '/jan.py'
+        open(script, 'w').write(src)
+        return subprocess.run([sys.executable, script, *args], timeout=20, capture_output=True).returncode
+
+    def test_cli_bad_args_exit_without_running(self):
+        self.assertEqual(self.cli('--help'), 2)
+        self.assertEqual(self.cli('register'), 2)
+        self.assertEqual(self.cli('register', ''), 1)
+        self.assertFalse(os.path.exists(self.cfg['log_file']))
+
+    def test_register_validation(self):
+        a = self.spawn()
+        self.assertIsNone(self.register(a, 'my'))
+        self.assertIsNone(self.register(a, '05000000'))
+        self.assertIsNone(Janitor.register(1, 'gf_a', config=self.cfg))
+        self.assertIsNone(Janitor.register(a.pid, 'gf_a', config=dict(self.cfg, protected_re=r'time\.sleep')))
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.register(a, 'gf_a, gf_b')['job'], 'gf_a,gf_b')
+        self.assertIsNone(self.register(a, 'gf_a,x'))
+
+
+class TestRegistryRobustness(Base):
+    def test_duplicate_registration_unions_jobs(self):
+        a = self.spawn()
+        self.register(a, 'gf_a')
+        self.register(a, 'gf_b')
+        self.statuses = {'gf_a': 'SUCCEEDED', 'gf_b': 'RUNNING'}
+        self.janitor().round()
+        self.assertIsNone(a.poll())
+        es = self.entries()
+        self.assertEqual(len(es), 1)
+        self.assertEqual(es[0]['job'], 'gf_a,gf_b')
+        self.statuses = {'gf_a': 'SUCCEEDED', 'gf_b': 'FAILED'}
+        self.janitor().round()
+        a.wait(timeout=5)
+
+    def test_nested_live_registration_survives_outer_kill(self):
+        p, cpid = self.spawn(WITH_CHILD, child=True)
+        self.register(p, 'gf_a')
+        Janitor.register(cpid, 'gf_b', 'child', config=self.cfg)
+        self.statuses = {'gf_a': 'SUCCEEDED', 'gf_b': 'RUNNING'}
+        self.janitor().round()
+        p.wait(timeout=5)
+        self.assertTrue(self.alive(cpid))
+        self.assertEqual([e['pid'] for e in self.entries()], [cpid])
+
+    def test_malformed_entry_does_not_abort_round(self):
+        a = self.spawn()
+        self.register(a, 'gf_a')
+        with open(self.cfg['registry_file'], 'a') as f:
+            f.write(json.dumps({'pid': a.pid + 1, 'start': 1, 'job': 5}) + '\n')
+            f.write(json.dumps({'pid': 1, 'start': 1, 'job': 'gf_q', 'first_missing': 'x', 'added': 'y'}) + '\n')
+        self.statuses = {'gf_a': 'FAILED'}
+        self.janitor(max_age_s=5).round()
+        a.wait(timeout=5)
+
+    def test_truncated_last_line_does_not_swallow_registration(self):
+        with open(self.cfg['registry_file'], 'w') as f:
+            f.write('{"pid": 1, "sta')
+        a = self.spawn()
+        self.register(a, 'gf_a')
+        self.assertEqual([e['pid'] for e in self.entries()], [a.pid])
+
+    def test_fetch_total_deadline(self):
+        import socket
+        srv = socket.socket()
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(1)
+        stop = []
+
+        def drip():
+            c, _ = srv.accept()
+            c.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 1000\r\n\r\n')
+            while not stop:
+                try:
+                    c.sendall(b'[')
+                except OSError:
+                    break
+                time.sleep(0.3)
+            c.close()
+
+        threading.Thread(target=drip, daemon=True).start()
+        j = self.janitor(dashboard=f'http://127.0.0.1:{srv.getsockname()[1]}', http_timeout_s=1)
+        j.fetch = j.fetch_statuses
+        t = time.time()
+        self.assertIsNone(j.fetch())
+        stop.append(1)
+        srv.close()
+        self.assertLess(time.time() - t, 3)
+
+    def test_unwritable_lock_file_returns_false(self):
+        self.assertFalse(self.janitor(lock_file='/proc/nonexistent/x.lock').acquire())
 
 
 if __name__ == '__main__':
