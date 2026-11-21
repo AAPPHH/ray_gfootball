@@ -14,7 +14,7 @@ TREE_PARENT = 'import subprocess,sys,time; subprocess.Popen([sys.executable,"-c"
 STALE = 'gf_zz9_20990101_0001'
 LIVE = 'gf_zz9_20990101_0002'
 TEST_RE = r'gf_zz9_\d{8}_\d{4,6}'
-PROT_PARENT = 'import subprocess,sys,time; subprocess.Popen(["vscode-"+"server","-c",' + repr(TREE_PARENT) + ',"x"], executable=sys.executable); time.sleep(120)'
+PROT_PARENT = 'import subprocess,sys,time; subprocess.Popen([sys.executable,"-c",' + repr(TREE_PARENT) + ',"vscode-"+"server"]); time.sleep(120)'
 
 
 class Stub:
