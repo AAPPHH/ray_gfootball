@@ -783,7 +783,7 @@ class DreamerPretrain:
         return {**out, **self.agent.bc_step(b, self.agent.spec["batch"])}
 
     def run(self) -> dict:
-        self.last = self.validate()
+        self.last = self.emit("init")
         self.tick("wm", self.cfg["wm_steps"], self.wm_step)
         self.tick("ac", self.cfg["ac_steps"], self.ac_step)
         self.agent.save(self.save_path, {"updates": self.step, "total_steps": 0, "total_matches": 0, "wall_s": 0.0, "rating_mu": 25.0, "rating_sigma": 8.333, "pretrain": {**self.cfg, **self.extra}})

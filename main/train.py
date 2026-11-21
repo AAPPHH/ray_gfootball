@@ -114,10 +114,10 @@ DGX_D5 = copy.deepcopy(DGX_D3)
 DGX_D5.update({"preset": "DGX_D5", "paths": {"warmstart": None, "expert": "lake:expert"},
                "dreamer": {**DGX_D3["dreamer"], "expert_frac": 0.25, "bc_lr": 1e-4, "log_keys": CONFIG["dreamer"]["log_keys"] + ["bc_loss", "bc_acc"]}})
 DGX_DP = copy.deepcopy(DGX_D3)
-DGX_DP.update({"preset": "DGX_DP", "mode": "dreamer_pretrain", "paths": {"warmstart": None, "expert": "lake:expert"},
+DGX_DP.update({"preset": "DGX_DP", "mode": "dreamer_pretrain", "paths": {"warmstart": None, "expert": "lake:expert@4"},
                "dreamer_pretrain": {"wm_steps": 20000, "ac_steps": 5000, "ac_mode": "bc+ac", "val_episodes": 6}})
 DGX_D6 = copy.deepcopy(DGX_D5)
-DGX_D6.update({"preset": "DGX_D6", "paths": {**DGX_D5["paths"], "warmstart": "lake:dreamer_pretrain"}})
+DGX_D6.update({"preset": "DGX_D6", "paths": {"warmstart": "lake:dreamer_pretrain", "expert": "lake:expert@4"}})
 RUNS = {"CPU_TRY": CPU_TRY, "GPU_E0": GPU_E0, "GPU_D0": GPU_D0, "DGX_EXPERT": DGX_EXPERT, "DGX_BC": DGX_BC, "DGX_E1": DGX_E1, "DGX_D1": DGX_D1, "DGX_D2": DGX_D2,
         "DGX_D3": DGX_D3, "DGX_D4": DGX_D4, "DGX_D5": DGX_D5, "DGX_DP": DGX_DP, "DGX_D6": DGX_D6}
 
@@ -361,6 +361,8 @@ def run(overrides: dict = None):
         return
     if cfg["mode"] == "dreamer_pretrain":
         pre = cfg["dreamer_pretrain"]
+        if cfg["paths"]["expert"] is None:
+            raise ValueError("dreamer_pretrain mode needs paths.expert (e.g. 'lake:expert@4')")
         cfg["dreamer"].update(bc_lr=pre["bc_lr"], expert_frac=0.0)
         cfg["learner"]["num_workers"], cfg["dreamer"]["replay_cap"] = 1, 1
         with store.open(cfg, "dreamer_pretrain", streams=("metrics",)) as run:
