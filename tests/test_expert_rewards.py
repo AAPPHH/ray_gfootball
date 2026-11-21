@@ -16,7 +16,7 @@ import agents as ag
 import football_env as fe
 import train as tr
 from deep_rl_architectures.sil import sil_mc_returns
-from football_env import ExpertFixer, ExpertGenerator, GameLake, read_table
+from football_env import ExpertRewards, ExpertFixer, ExpertGenerator, GameLake, read_table
 
 KICK = {0: [(15, 1), (50, -1)], 1: [(12, -1)], 2: []}
 LENS = {0: 80, 1: 30, 2: 20}
@@ -26,7 +26,8 @@ def episode(ep):
     rng = np.random.default_rng(ep)
     obs = rng.random((LENS[ep], fe.OBS_DIM)).astype(np.float32) * 0.5 + 0.3
     for k, sign in KICK[ep]:
-        obs[k - 10:k, 88] = 0.95 * sign
+        obs[k - 10:k, 88] = 0.97 * sign
+        obs[k - 10:k, 89] = 0.0
         obs[k, 88:90] = 0.0
     return obs
 
@@ -83,6 +84,17 @@ class FixExpert(unittest.TestCase):
         self.assertEqual((self.report["goals_for"], self.report["goals_against"], self.report["episodes"]), (1, 2, 3))
         a, b = read_table(src), read_table(self.v3["path"])
         self.assertTrue(all(a.column(n).equals(b.column(n)) for n in ("obs", "action", "active", "episode_id", "step")))
+
+
+class HalfTime(unittest.TestCase):
+    def test_delayed_halftime_reset_is_not_a_goal(self):
+        obs = np.full((1600, fe.OBS_DIM), 0.3, np.float32)
+        obs[1490:1509, 88:90] = [0.93, 0.0]
+        obs[1509:, 88:90] = 0.0
+        self.assertEqual(ExpertRewards.rows(obs).sum(), 0)
+        obs[1200:1209, 88:90] = [1.0, 0.0]
+        obs[1209:, 88:90] = 0.0
+        self.assertEqual(ExpertRewards.rows(obs)[1208], 1.0)
 
 
 class Consumers(unittest.TestCase):
