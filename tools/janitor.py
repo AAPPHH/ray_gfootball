@@ -1,8 +1,10 @@
+import fcntl
 import os
 import re
 import signal
-import sys
+import socket
 import time
+from urllib.parse import urlparse
 
 BASE = '/home/john/ray_gfootball/.worktrees/dreamer'
 CONFIG = {
@@ -19,6 +21,10 @@ CONFIG = {
     'log_file': BASE + '/lake/ray/janitor.log',
     'protected_re': r'raylet|gcs_server|ray::|dashboard|vscode-server|JobSupervisor|job_supervisor',
     'protected_argv0_re': r'^claude',
+    'match_argv0_re': r'^(?:python[\d.]*|ray|bash|sh|dash|zsh)$',
+    'train_argv0_re': r'^python[\d.]*$',
+    'unknown_age_s': 3600,
+    'http_timeout_s': 20,
     'terminal': ['SUCCEEDED', 'FAILED', 'STOPPED'],
     'active': ['RUNNING', 'PENDING'],
 }
@@ -27,8 +33,8 @@ CONFIG = {
 class Proc:
     TICKS = os.sysconf('SC_CLK_TCK')
 
-    def __init__(self, pid, state, ppid, start, uid, cmdline):
-        self.pid, self.state, self.ppid, self.start, self.uid, self.cmdline = pid, state, ppid, start, uid, cmdline
+    def __init__(self, pid, state, ppid, start, uid, cmdline, argv=()):
+        self.pid, self.state, self.ppid, self.start, self.uid, self.cmdline, self.argv = pid, state, ppid, start, uid, cmdline, list(argv)
 
     @classmethod
     def read(cls, pid):
@@ -37,8 +43,9 @@ class Proc:
                 raw = f.read()
             rest = raw[raw.rindex(')') + 2:].split()
             with open(f'/proc/{pid}/cmdline', 'rb') as f:
-                cmd = f.read().replace(b'\0', b' ').decode(errors='replace').strip()
-            return cls(pid, rest[0], int(rest[1]), int(rest[19]) / cls.TICKS, os.stat(f'/proc/{pid}').st_uid, cmd)
+                raw_cmd = f.read()
+            argv = [a.decode(errors='replace') for a in raw_cmd.split(b'\0') if a]
+            return cls(pid, rest[0], int(rest[1]), int(rest[19]) / cls.TICKS, os.stat(f'/proc/{pid}').st_uid, ' '.join(argv), argv)
         except (OSError, ValueError, IndexError):
             return None
 
@@ -59,27 +66,52 @@ class Proc:
 
     @property
     def argv0(self):
-        return os.path.basename(self.cmdline.split(' ')[0]) if self.cmdline else ''
+        return os.path.basename(self.argv[0]) if self.argv else ''
+
+    @property
+    def cwd(self):
+        try:
+            return os.readlink(f'/proc/{self.pid}/cwd')
+        except OSError:
+            return ''
 
 
 class JobStatus:
     def __init__(self, config):
         self.c = config
 
-    def fetch(self):
+    def reachable(self, url):
+        u = urlparse(url)
+        try:
+            socket.create_connection((u.hostname, u.port or 80), timeout=3).close()
+            return True
+        except OSError:
+            return False
+
+    def list_jobs(self, url):
         from ray.job_submission import JobSubmissionClient
+        return JobSubmissionClient(url).list_jobs()
+
+    def fetch(self):
         merged, answered = {}, False
-        for url in self.c['dashboards']:
-            try:
-                jobs = JobSubmissionClient(url).list_jobs()
-            except Exception:
-                continue
-            answered = True
-            for j in jobs:
-                st = getattr(j.status, 'value', str(j.status))
-                jid = j.submission_id or j.job_id
-                if jid and (jid not in merged or st in self.c['active']):
-                    merged[jid] = st
+        old = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(self.c['http_timeout_s'])
+        try:
+            for url in self.c['dashboards']:
+                if not self.reachable(url):
+                    continue
+                try:
+                    jobs = self.list_jobs(url)
+                except Exception:
+                    return None
+                answered = True
+                for j in jobs:
+                    st = getattr(j.status, 'value', str(j.status))
+                    jid = j.submission_id or j.job_id
+                    if jid and (jid not in merged or st in self.c['active']):
+                        merged[jid] = st
+        finally:
+            socket.setdefaulttimeout(old)
         return merged if answered else None
 
 
@@ -89,6 +121,9 @@ class Janitor:
         self.job_re = re.compile(config['job_re'])
         self.protected = re.compile(config['protected_re'])
         self.protected_argv0 = re.compile(config['protected_argv0_re'])
+        self.match_argv0 = re.compile(config['match_argv0_re'])
+        self.train_argv0 = re.compile(config['train_argv0_re'])
+        self.lock_fd = None
         self.status = status or JobStatus(config)
         self.uid = os.getuid()
         self.idle = 0
@@ -100,38 +135,21 @@ class Janitor:
 
     def acquire(self):
         os.makedirs(os.path.dirname(self.c['pid_file']), exist_ok=True)
-        for _ in range(2):
-            try:
-                fd = os.open(self.c['pid_file'], os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                if self.holder_alive():
-                    return False
-                try:
-                    os.remove(self.c['pid_file'])
-                except FileNotFoundError:
-                    pass
-                continue
-            with os.fdopen(fd, 'w') as f:
-                f.write(str(os.getpid()))
-            return True
-        return False
-
-    def holder_alive(self):
+        fd = os.open(self.c['pid_file'], os.O_CREAT | os.O_RDWR, 0o644)
         try:
-            with open(self.c['pid_file']) as f:
-                pid = int(f.read().strip())
-        except (OSError, ValueError):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
             return False
-        p = Proc.read(pid)
-        return bool(p) and p.state != 'Z' and pid != os.getpid() and 'janitor' in p.cmdline
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        self.lock_fd = fd
+        return True
 
     def release(self):
-        try:
-            with open(self.c['pid_file']) as f:
-                if int(f.read().strip()) == os.getpid():
-                    os.remove(self.c['pid_file'])
-        except (OSError, ValueError):
-            pass
+        if self.lock_fd is not None:
+            os.close(self.lock_fd)
+            self.lock_fd = None
 
     def ancestors(self, procs):
         out, pid = set(), os.getpid()
@@ -150,55 +168,68 @@ class Janitor:
             kids.setdefault(p.ppid, []).append(p.pid)
         return kids
 
-    def subtree(self, pid, kids):
+    def subtree(self, pid, kids, procs, safe, seen):
+        q = procs[pid]
+        if pid in seen or q.state == 'Z' or self.never(q, safe):
+            return []
+        seen.add(pid)
         out = []
         for k in kids.get(pid, []):
-            out += self.subtree(k, kids)
-        return out + [pid]
+            out += self.subtree(k, kids, procs, safe, seen)
+        return out + [q] if q.age >= self.c['min_age_s'] else out
+
+    def is_train(self, p):
+        if not self.train_argv0.match(p.argv0):
+            return False
+        target = os.path.normpath(self.c['train_path'])
+        return any(a.endswith('train.py') and os.path.normpath(os.path.join(p.cwd or '/', a)) == target for a in p.argv[1:])
+
+    def job_ids(self, p):
+        return set(self.job_re.findall(p.cmdline)) if self.match_argv0.match(p.argv0) else set()
 
     def is_stale(self, p, statuses):
-        ids = set(self.job_re.findall(p.cmdline))
-        train = self.c['train_path'] in p.cmdline
-        if not ids and not train:
-            return False
-        if ids and all(statuses.get(i) not in self.c['active'] for i in ids):
-            return True
-        if train and not ids:
+        ids = self.job_ids(p)
+        if ids:
+            return all(self.id_stale(i, p, statuses) for i in ids)
+        if self.is_train(p):
             return not any(i.startswith('gf_') and s == 'RUNNING' for i, s in statuses.items())
         return False
 
+    def id_stale(self, i, p, statuses):
+        s = statuses.get(i)
+        if s in self.c['active']:
+            return False
+        return p.age >= self.c['unknown_age_s'] if s is None else True
+
     def stale_roots(self, procs, statuses, safe):
-        roots = {}
-        for p in procs.values():
-            if p.state == 'Z' or self.never(p, safe) or p.age < self.c['min_age_s'] or not self.is_stale(p, statuses):
-                continue
-            roots[p.pid] = p
-        return roots
+        return {p.pid: p for p in procs.values() if p.state != 'Z' and not self.never(p, safe) and p.age >= self.c['min_age_s'] and self.is_stale(p, statuses)}
 
-    def alive(self, pid):
-        p = Proc.read(pid)
-        return bool(p) and p.state != 'Z'
+    def alive(self, p):
+        q = Proc.read(p.pid)
+        return bool(q) and q.start == p.start and q.state != 'Z'
 
-    def terminate(self, pids):
-        for pid in pids:
-            self.send(pid, signal.SIGTERM)
+    def send(self, p, sig):
+        q = Proc.read(p.pid)
+        if q and q.start == p.start:
+            try:
+                os.kill(p.pid, sig)
+            except OSError:
+                pass
+
+    def terminate(self, victims):
+        for p in victims:
+            self.send(p, signal.SIGTERM)
         end = time.time() + self.c['grace_s']
-        while time.time() < end and any(self.alive(p) for p in pids):
+        while time.time() < end and any(self.alive(p) for p in victims):
             time.sleep(0.2)
-        for pid in pids:
-            if self.alive(pid):
-                self.log(f'SIGKILL pid={pid}')
-                self.send(pid, signal.SIGKILL)
-
-    def send(self, pid, sig):
-        try:
-            os.kill(pid, sig)
-        except OSError:
-            pass
+        for p in victims:
+            if self.alive(p):
+                self.log(f'SIGKILL pid={p.pid}')
+                self.send(p, signal.SIGKILL)
 
     def run_round(self):
-        procs = Proc.snapshot()
         statuses = self.status.fetch()
+        procs = Proc.snapshot()
         safe = self.ancestors(procs)
         safe.add(os.getpid())
         zombies = [p for p in procs.values() if p.state == 'Z' and p.uid == self.uid]
@@ -206,25 +237,20 @@ class Janitor:
         kids = self.children(procs)
         victims, seen = [], set()
         for r in roots.values():
-            for pid in self.subtree(r.pid, kids):
-                q = procs[pid]
-                if pid in seen or q.state == 'Z' or self.never(q, safe) or q.age < self.c['min_age_s']:
-                    continue
-                seen.add(pid)
-                victims.append(pid)
+            victims += self.subtree(r.pid, kids, procs, safe, seen)
         for z in zombies:
             par = procs.get(z.ppid)
             self.log(f'zombie pid={z.pid} parent={z.ppid} cmd={par.cmdline[:120] if par else None}')
-            if par and z.ppid != 1 and not self.c['dry_run']:
-                self.send(z.ppid, signal.SIGCHLD)
+            if par and z.ppid != 1 and not self.never(par, safe) and not self.c['dry_run']:
+                self.send(par, signal.SIGCHLD)
             if z.ppid in roots:
                 self.log(f'zombie pid={z.pid} parent {z.ppid} is stale, terminating parent')
-        for pid in victims:
-            self.log(f'{"would kill" if self.c["dry_run"] else "kill"} pid={pid} stale cmd={procs[pid].cmdline[:120]}')
+        for p in victims:
+            self.log(f'{"would kill" if self.c["dry_run"] else "kill"} pid={p.pid} stale cmd={p.cmdline[:120]}')
         if victims and not self.c['dry_run']:
             self.terminate(victims)
         active = None if statuses is None else [i for i, s in statuses.items() if i.startswith('gf_') and s in self.c['active']]
-        trains = [p for p in procs.values() if self.c['train_path'] in p.cmdline and p.pid not in safe and p.state != 'Z']
+        trains = [p for p in procs.values() if p.pid not in safe and p.state != 'Z' and p.uid == self.uid and self.is_train(p)]
         idle = not victims and active == [] and not trains
         self.idle = self.idle + 1 if idle else 0
         self.log(f'round zombies={len(zombies)} stale_roots={len(roots)} killed={len(victims)} active_jobs={"?" if active is None else len(active)} train={len(trains)} idle={self.idle}')
