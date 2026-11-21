@@ -15,7 +15,8 @@ CONFIG = {
     'dry_run': False,
     'job_re': r'gf_(?:expert|bc|e\d+|d\d+)_\d{8}_\d{4,6}',
     'train_path': BASE + '/main/train.py',
-    'dashboards': ['http://127.0.0.1:8275', 'http://127.0.0.1:8265'],
+    'train_suffix': 'main/train.py',
+    'dashboards': ['http://127.0.0.1:8275'],
     'stop_file': BASE + '/lake/ray/STOP_janitor',
     'pid_file': BASE + '/lake/ray/janitor.pid',
     'log_file': BASE + '/lake/ray/janitor.log',
@@ -184,6 +185,9 @@ class Janitor:
         target = os.path.normpath(self.c['train_path'])
         return any(a.endswith('train.py') and os.path.normpath(os.path.join(p.cwd or '/', a)) == target for a in p.argv[1:])
 
+    def maybe_train(self, p):
+        return bool(self.train_argv0.match(p.argv0)) and not p.cwd and any(a.endswith(self.c['train_suffix']) for a in p.argv[1:])
+
     def job_ids(self, p):
         return set(self.job_re.findall(p.cmdline)) if self.match_argv0.match(p.argv0) else set()
 
@@ -250,7 +254,7 @@ class Janitor:
         if victims and not self.c['dry_run']:
             self.terminate(victims)
         active = None if statuses is None else [i for i, s in statuses.items() if i.startswith('gf_') and s in self.c['active']]
-        trains = [p for p in procs.values() if p.pid not in safe and p.state != 'Z' and p.uid == self.uid and self.is_train(p)]
+        trains = [p for p in procs.values() if p.pid not in safe and p.state != 'Z' and p.uid == self.uid and (self.is_train(p) or self.maybe_train(p))]
         idle = not victims and active == [] and not trains
         self.idle = self.idle + 1 if idle else 0
         self.log(f'round zombies={len(zombies)} stale_roots={len(roots)} killed={len(victims)} active_jobs={"?" if active is None else len(active)} train={len(trains)} idle={self.idle}')

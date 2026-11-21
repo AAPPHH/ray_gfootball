@@ -30,7 +30,7 @@ class JanitorCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.cfg = dict(CONFIG, min_age_s=0, unknown_age_s=0, grace_s=2, job_re=TEST_RE, interval_s=0, log_file=self.tmp.name + '/j.log',
                         pid_file=self.tmp.name + '/j.pid', stop_file=self.tmp.name + '/STOP',
-                        train_path=self.tmp.name + '/never/train.py')
+                        train_path=self.tmp.name + '/never/train.py', train_suffix='never/train.py')
         self.procs = []
 
     def tearDown(self):
