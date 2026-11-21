@@ -99,7 +99,7 @@ DGX_E1 = {"agent": "impala", "preset": "DGX_E1", "train_seconds": 2 * 3600, "pat
           "impala": {"device": "cuda", "lr": 3.5e-4, "gamma": 0.997, "value_coeff": 0.5},
           "eval": {"every": 50, "games": 30, "actor": dict(DGX_CPU)}, "checkpoint_every": 50, "log_every": 10}
 DGX_D1 = {"agent": "dreamer", "preset": "DGX_D1", "train_seconds": 24 * 3600, "env": {"rewards": "scoring,checkpoints"},
-          "ray": {"worker": dict(DGX_CPU)}, "learner": {"num_workers": 24},
+          "ray": {"worker": dict(DGX_CPU)}, "learner": {"num_workers": 20},
           "dreamer": {"device": "cuda", "train_ratio": 32, "replay_cap": 1_000_000, "prefill": 20_000, "model": {"units": 512, "deter": 512, "hidden": 512}},
           "eval": {"every": 50, "games": 30, "actor": dict(DGX_CPU)}, "checkpoint_every": 50, "log_every": 10}
 DGX_D2 = copy.deepcopy(DGX_D1)
@@ -125,7 +125,8 @@ def ray_init(cfg: dict):
     r = cfg["ray"]
     ray.init(address=r["address"], namespace=r["namespace"], ignore_reinit_error=True, logging_level="WARNING",
              runtime_env={"py_modules": [str(Path(deep_rl_architectures.__file__).resolve().parent)], "working_dir": str(HERE),
-                          "excludes": ["__pycache__", "*.pt", "*.parquet"], "env_vars": r["env_vars"]})
+                          "excludes": ["__pycache__", "*.pt", "*.parquet", "lake"], "py_executable": sys.executable,
+                          "env_vars": {"RAY_DEFAULT_PYTHON_VERSION_MATCH_LEVEL": "minor", **r["env_vars"]}})
 
 def free_cpu_error(cfg: dict, need: int = None):
     worker = cfg["ray"]["worker"]
