@@ -1,3 +1,4 @@
+import copy
 import math
 import time
 from pathlib import Path
@@ -505,8 +506,19 @@ class DreamerExpertReplay(Replay):
             d["rew"][e, 1:n + 1, 0] = part["reward"].values.astype(np.float32)
             d["first"][e, 0] = 1.0
             d["term"][e, n] = float(n < GAME_STEPS)
-            self.n[e], self.steps = n + 1, self.steps + n
+            self.n[e], self.ptr[e], self.steps = n + 1, (n + 1) % self.cap, self.steps + n
 
+    def subset(self, ix):
+        part = copy.copy(self)
+        part.data, part.n, part.ptr = {k: v[ix] for k, v in self.data.items()}, self.n[ix], self.ptr[ix]
+        part.episodes, part.steps = len(ix), int((part.n - 1).sum())
+        return part
+
+    def holdout(self, k: int, seed: int):
+        if not 0 < k < self.episodes:
+            raise ValueError(f"val_episodes must be in [1, {self.episodes - 1}] for {self.episodes} expert episodes, got {k}")
+        order = np.random.default_rng(seed).permutation(self.episodes)
+        return self.subset(np.sort(order[k:])), self.subset(np.sort(order[:k]))
 
 class DreamerAgent(Agent):
     kind = "dreamer"
@@ -543,6 +555,17 @@ class DreamerAgent(Agent):
             self.mix = frac > 0.0
             if self.bc_lr > 0.0:
                 self.bc_opt = torch.optim.Adam(self.model.actor.parameters(), lr=self.bc_lr)
+        if spec.get("warmstart"):
+            self.load_warmstart(spec["warmstart"])
+
+    def load_warmstart(self, path):
+        ckpt = self.read_checkpoint(path)
+        try:
+            self.model.load_state_dict(ckpt["model"])
+        except RuntimeError as e:
+            raise ValueError(f"dreamer warmstart {path} does not match the model: {str(e)[:300]}") from e
+        if self.spec.get("warmstart_opt"):
+            self.opt.load_state_dict(ckpt["optimizer"])
 
     def policy_state(self):
         return {k: v for k, v in self.model.state_dict().items() if k.split(".")[0] in DREAMER_POLICY_KEYS}
@@ -593,17 +616,28 @@ class DreamerAgent(Agent):
         env, exp = self.replay.sample(B - self.n_expert, T, self.rng), self.expert.sample(self.n_expert, T, self.rng)
         return {k: np.concatenate([env[k], exp[k]]) for k in env}
 
-    def bc_step(self, batch) -> dict:
+    def bc_forward(self, rows):
         m = self.model
-        rows = {k: batch[k][-self.n_expert:] for k in ("obs", "act", "first")}
         with m.amp():
             with torch.no_grad():
                 deter, stoch, _, _ = m.rssm.observe(m.enc(rows["obs"]), rows["act"], rows["first"][..., 0], None, True, Noise())
                 feat = m.feat(deter, stoch)
             logp = m.actor_dist(feat).logp.float()
         valid = rows["act"].sum(-1)
-        loss = -((rows["act"] * logp).sum(-1) * valid).sum() / valid.sum().clamp(min=1.0)
-        params = list(m.actor.parameters())
+        count = valid.sum().clamp(min=1.0)
+        loss = -((rows["act"] * logp).sum(-1) * valid).sum() / count
+        acc = ((logp.argmax(-1) == rows["act"].argmax(-1)).float() * valid).sum() / count
+        return loss, acc
+
+    def bc_eval(self, batch) -> dict:
+        with torch.no_grad():
+            loss, acc = self.bc_forward({k: batch[k] for k in ("obs", "act", "first")})
+        return {"bc_loss": float(loss), "bc_acc": float(acc)}
+
+    def bc_step(self, batch, n: int = None) -> dict:
+        rows = {k: batch[k][-(n or self.n_expert):] for k in ("obs", "act", "first")}
+        loss, acc = self.bc_forward(rows)
+        params = list(self.model.actor.parameters())
         grads = torch.autograd.grad(loss, params)
         saved = [p.grad for p in params]
         for p, g in zip(params, grads):
@@ -613,7 +647,6 @@ class DreamerAgent(Agent):
             self.bc_opt.step()
         for p, g in zip(params, saved):
             p.grad = g
-        acc = ((logp.argmax(-1) == rows["act"].argmax(-1)).float() * valid).sum() / valid.sum().clamp(min=1.0)
         return {"bc_loss": float(loss.detach()), "bc_acc": float(acc)}
 
     def update(self, rollouts: list) -> dict:
@@ -697,6 +730,65 @@ class BCWarmstart:
                 torch.save({'model': model.state_dict(), 'val_acc': val_acc, 'epoch': epoch + 1}, self.save_path)
         print(f"best val acc {best:.1f}% saved to {self.save_path}")
         return model, val_acc
+
+class DreamerPretrain:
+    WM_KEYS = ("dyn", "rep", "recon", "rew", "con")
+
+    def __init__(self, agent, cfg: dict, save_path, extra: dict = None, log=None):
+        self.agent, self.cfg, self.save_path, self.extra, self.log = agent, cfg, save_path, extra or {}, log
+        if cfg["ac_mode"] not in ("bc", "bc+ac"):
+            raise ValueError(f"dreamer_pretrain.ac_mode must be 'bc' or 'bc+ac', got {cfg['ac_mode']!r}")
+        if agent.bc_opt is None or agent.expert is None:
+            raise ValueError("dreamer_pretrain needs paths.expert and dreamer.bc_lr > 0")
+        self.train, self.val = agent.expert.holdout(cfg["val_episodes"], cfg["seed"])
+        self.rng, self.step, self.acc = np.random.default_rng(cfg["seed"]), 0, {}
+
+    def batch(self, replay, rng):
+        a = self.agent
+        return {k: torch.as_tensor(v, device=a.device) for k, v in replay.sample(a.spec["batch"], a.spec["T"], rng).items()}
+
+    def tally(self, out: dict):
+        for k, v in out.items():
+            if getattr(v, "ndim", 0) == 0:
+                self.acc.setdefault(k, []).append(float(v))
+
+    def validate(self) -> dict:
+        a, rng, rows = self.agent, np.random.default_rng(self.cfg["seed"] + 1), []
+        for _ in range(self.cfg["val_batches"]):
+            b = self.batch(self.val, rng)
+            with torch.no_grad():
+                out = a.model.learn_loss(b)[1]
+            rows.append({**{k: float(out[k]) for k in self.WM_KEYS}, **a.bc_eval(b)})
+        return {f"val_{k}": float(np.mean([r[k] for r in rows])) for k in rows[0]}
+
+    def emit(self, phase: str):
+        row = {"phase": phase, "step": self.step, **{f"train_{k}": float(np.mean(v)) for k, v in self.acc.items() if k in self.WM_KEYS + ("bc_loss", "bc_acc")}, **self.validate()}
+        self.acc = {}
+        if self.log:
+            self.log(row)
+        return row
+
+    def tick(self, phase: str, n: int, fn):
+        for i in range(1, n + 1):
+            self.step += 1
+            self.tally(fn(self.batch(self.train, self.rng)))
+            if i % self.cfg["log_every"] == 0 or i == n:
+                self.last = self.emit(phase)
+
+    def wm_step(self, b) -> dict:
+        return self.agent.model.learn(b) or {}
+
+    def ac_step(self, b) -> dict:
+        out = self.agent.model.update(b) or {} if self.cfg["ac_mode"] == "bc+ac" else {}
+        return {**out, **self.agent.bc_step(b, self.agent.spec["batch"])}
+
+    def run(self) -> dict:
+        self.last = self.validate()
+        self.tick("wm", self.cfg["wm_steps"], self.wm_step)
+        self.tick("ac", self.cfg["ac_steps"], self.ac_step)
+        self.agent.save(self.save_path, {"updates": self.step, "total_steps": 0, "total_matches": 0, "wall_s": 0.0, "rating_mu": 25.0, "rating_sigma": 8.333, "pretrain": {**self.cfg, **self.extra}})
+        return self.last
+
 
 AGENTS = {"impala": ImpalaAgent, "dreamer": DreamerAgent}
 
