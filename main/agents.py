@@ -10,11 +10,11 @@ from torch.amp import autocast, GradScaler
 from torch.distributions import Categorical
 from torch.utils.data import DataLoader, Dataset
 from deep_rl_architectures import dreamer as DR
-from deep_rl_architectures.dreamer_core import Replay
+from deep_rl_architectures.dreamer_core import Noise, Replay
 from deep_rl_architectures.impala import PopArtAdapter, impala_loss, impala_targets
 from deep_rl_architectures.sil import GoldenMemory, sil_clipped_step, sil_mc_returns
 from football_env import read_table
-from football_env import FEATURE_DIM, NO_ACTION, NUM_ACTIONS, OBS_DIM, FeatureEngineer
+from football_env import FEATURE_DIM, GAME_STEPS, NO_ACTION, NUM_ACTIONS, OBS_DIM, FeatureEngineer
 
 VTRACE = {"rho_bar": 1.0, "c_bar": 1.0, "log_rho_clip": 20.0, "adv_sigma_norm": False, "value_loss_form": "mse"}
 DREAMER_POLICY_KEYS = ("enc", "rssm", "actor")
@@ -482,12 +482,38 @@ class ImpalaAgent(Agent):
 
     opt = property(lambda self: self.optimizer)
 
+class DreamerExpertReplay(Replay):
+    def __init__(self, source, T: int):
+        df = read_table(source).to_pandas().sort_values(["episode_id", "step"], kind="stable").reset_index(drop=True)
+        eps = [ix for ix in df.groupby("episode_id", sort=True).indices.values() if len(ix) + 1 >= T]
+        if not eps:
+            raise ValueError(f"expert data {source} has no episode with at least {T - 1} steps")
+        O, A = OBS_DIM + FEATURE_DIM, NUM_ACTIONS
+        super().__init__(len(eps), max(len(ix) for ix in eps) + 1, {"obs": O, "priv": 1, "act": A, "rew": 1, "first": 1, "term": 1})
+        self.steps, self.episodes = 0, len(eps)
+        for e, ix in enumerate(eps):
+            part = df.iloc[ix]
+            obs = np.stack([np.frombuffer(b, dtype=np.float32) for b in part["obs"]])
+            if obs.shape[1] != OBS_DIM:
+                raise ValueError(f"expert obs width {obs.shape[1]} != {OBS_DIM}")
+            feat = np.stack([FeatureEngineer.extract(o, a) for o, a in zip(obs, part["active"].values.astype(np.int64))])
+            n = len(ix)
+            d = self.data
+            d["obs"][e, :n] = np.concatenate([obs, feat], axis=1)
+            d["obs"][e, n] = d["obs"][e, n - 1]
+            d["act"][e, np.arange(n), part["action"].values.astype(np.int64)] = 1.0
+            d["rew"][e, 1:n + 1, 0] = part["reward"].values.astype(np.float32)
+            d["first"][e, 0] = 1.0
+            d["term"][e, n] = float(n < GAME_STEPS)
+            self.n[e], self.steps = n + 1, self.steps + n
+
+
 class DreamerAgent(Agent):
     kind = "dreamer"
     rollout_fields = ("first", "trunc", "next_obs", "next_feat")
 
     def __init__(self, spec: dict, learner: bool = False):
-        self.spec, self.learner, self.warmstarted = spec, learner, False
+        self.spec, self.learner, self.warmstarted, self.mix = spec, learner, False, False
         self.A, self.O = NUM_ACTIONS, OBS_DIM + FEATURE_DIM
         auto = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.device = (auto if spec["device"] == "auto" else torch.device(spec["device"])) if learner else torch.device("cpu")
@@ -500,6 +526,23 @@ class DreamerAgent(Agent):
         self.replay = Replay(workers, max(spec["replay_cap"] // workers, spec["T"] + 1), {"obs": self.O, "priv": 1, "act": self.A, "rew": 1, "first": 1, "term": 1})
         self.rng = np.random.default_rng(spec["seed"])
         self.carry, self.env_steps, self.credit, self.updates, self.last, self.credited_steps = np.zeros(workers), 0, 0.0, 0, {}, 0
+        frac, self.bc_lr, self.expert, self.n_expert, self.bc_opt = float(spec.get("expert_frac", 0.0)), float(spec.get("bc_lr", 0.0)), None, 0, None
+        if not 0.0 <= frac < 1.0:
+            raise ValueError(f"dreamer expert_frac must be in [0, 1), got {frac}")
+        if spec.get("expert") and frac == 0.0 and self.bc_lr == 0.0:
+            raise ValueError("dreamer paths.expert is set but expert_frac and bc_lr are both 0")
+        if frac > 0.0 or self.bc_lr > 0.0:
+            if not spec.get("expert"):
+                raise ValueError("dreamer expert_frac / bc_lr need paths.expert (e.g. 'lake:expert')")
+            if self.model.actor_in != "latent":
+                raise ValueError("dreamer bc_lr needs model.actor_in 'latent'")
+            self.n_expert = max(1, round(frac * spec["batch"])) if frac > 0.0 else spec["batch"] // 4 or 1
+            if self.n_expert >= spec["batch"]:
+                raise ValueError(f"expert rows {self.n_expert} must be below batch {spec['batch']}")
+            self.expert = DreamerExpertReplay(spec["expert"], spec["T"])
+            self.mix = frac > 0.0
+            if self.bc_lr > 0.0:
+                self.bc_opt = torch.optim.Adam(self.model.actor.parameters(), lr=self.bc_lr)
 
     def policy_state(self):
         return {k: v for k, v in self.model.state_dict().items() if k.split(".")[0] in DREAMER_POLICY_KEYS}
@@ -543,17 +586,49 @@ class DreamerAgent(Agent):
             self.credit += n * self.spec["train_ratio"]
             self.credited_steps += n
 
+    def sample(self) -> dict:
+        B, T = self.spec["batch"], self.spec["T"]
+        if not self.mix:
+            return self.replay.sample(B, T, self.rng)
+        env, exp = self.replay.sample(B - self.n_expert, T, self.rng), self.expert.sample(self.n_expert, T, self.rng)
+        return {k: np.concatenate([env[k], exp[k]]) for k in env}
+
+    def bc_step(self, batch) -> dict:
+        m = self.model
+        rows = {k: batch[k][-self.n_expert:] for k in ("obs", "act", "first")}
+        with m.amp():
+            with torch.no_grad():
+                deter, stoch, _, _ = m.rssm.observe(m.enc(rows["obs"]), rows["act"], rows["first"][..., 0], None, True, Noise())
+                feat = m.feat(deter, stoch)
+            logp = m.actor_dist(feat).logp.float()
+        valid = rows["act"].sum(-1)
+        loss = -((rows["act"] * logp).sum(-1) * valid).sum() / valid.sum().clamp(min=1.0)
+        params = list(m.actor.parameters())
+        grads = torch.autograd.grad(loss, params)
+        saved = [p.grad for p in params]
+        for p, g in zip(params, grads):
+            p.grad = g
+        gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
+        if bool(torch.isfinite(gn)):
+            self.bc_opt.step()
+        for p, g in zip(params, saved):
+            p.grad = g
+        acc = ((logp.argmax(-1) == rows["act"].argmax(-1)).float() * valid).sum() / valid.sum().clamp(min=1.0)
+        return {"bc_loss": float(loss.detach()), "bc_acc": float(acc)}
+
     def update(self, rollouts: list) -> dict:
         bt = self.spec["batch"] * self.spec["T"]
         cap = self.spec["max_updates"] or 2 * math.ceil(sum(len(r['act']) for r in rollouts) * self.spec["train_ratio"] / bt)
         done_updates = 0
         while self.credit >= bt and self.replay.ready(self.spec["T"]) and done_updates < cap:
             self.credit -= bt
-            batch = {k: torch.as_tensor(v, device=self.device) for k, v in self.replay.sample(self.spec["batch"], self.spec["T"], self.rng).items()}
+            batch = {k: torch.as_tensor(v, device=self.device) for k, v in self.sample().items()}
             m = self.model.update(batch)
             done_updates += 1
             if m is not None:
                 self.last = {k: float(v) for k, v in m.items() if v.ndim == 0}
+            if self.bc_opt is not None:
+                self.last.update(self.bc_step(batch if self.mix else {k: torch.as_tensor(v, device=self.device) for k, v in self.expert.sample(self.n_expert, self.spec["T"], self.rng).items()}))
         self.credit = min(self.credit, bt * cap)
         self.updates += done_updates
         return {**self.last, "model_updates": float(done_updates), "train_ratio_eff": self.updates * bt / max(self.credited_steps, 1)}

@@ -37,7 +37,7 @@ CONFIG = {
         golden_capacity=2048, golden_max_uses=5, vtrace=dict(VTRACE),
     ),
     "dreamer": dict(
-        batch=16, T=64, replay_cap=1_000_000, prefill=20_000, train_ratio=16, max_updates=None, seed=0, device="cpu",
+        batch=16, T=64, replay_cap=1_000_000, prefill=20_000, train_ratio=16, max_updates=None, seed=0, device="cpu", expert_frac=0.0, bc_lr=0.0,
         log_keys=["dyn", "rep", "recon", "rew", "con", "policy", "value", "repval", "actor_entropy", "ret_mean", "v_ev", "adv_std"],
         model={
             "deter": 512, "hidden": 512, "units": 512, "stoch": 16, "discrete": 16, "layers": 2, "head_layers": 1, "unimix": 0.01,
@@ -109,8 +109,11 @@ DGX_D3 = copy.deepcopy(DGX_D1)
 DGX_D3.update({"preset": "DGX_D3", "dreamer": {**DGX_D1["dreamer"], "batch": 64, "model": {**DGX_D1["dreamer"]["model"], **FAST}}})
 DGX_D4 = copy.deepcopy(DGX_D2)
 DGX_D4.update({"preset": "DGX_D4", "dreamer": {**DGX_D2["dreamer"], "batch": 64, "model": {**DGX_D2["dreamer"]["model"], **FAST}}})
+DGX_D5 = copy.deepcopy(DGX_D3)
+DGX_D5.update({"preset": "DGX_D5", "paths": {"warmstart": None, "expert": "lake:expert"},
+               "dreamer": {**DGX_D3["dreamer"], "expert_frac": 0.25, "bc_lr": 1e-4, "log_keys": CONFIG["dreamer"]["log_keys"] + ["bc_loss", "bc_acc"]}})
 RUNS = {"CPU_TRY": CPU_TRY, "GPU_E0": GPU_E0, "GPU_D0": GPU_D0, "DGX_EXPERT": DGX_EXPERT, "DGX_BC": DGX_BC, "DGX_E1": DGX_E1, "DGX_D1": DGX_D1, "DGX_D2": DGX_D2,
-        "DGX_D3": DGX_D3, "DGX_D4": DGX_D4}
+        "DGX_D3": DGX_D3, "DGX_D4": DGX_D4, "DGX_D5": DGX_D5}
 
 def deep_merge(base: dict, over: dict) -> dict:
     for k, v in over.items():
@@ -120,8 +123,13 @@ def deep_merge(base: dict, over: dict) -> dict:
 def agent_spec(cfg: dict, resolve: bool = True, resumed: bool = False, pinned: dict = None) -> dict:
     kind, l = cfg["agent"], cfg["learner"]
     spec = {"agent": kind, **copy.deepcopy(cfg[kind]), **{k: l[k] for k in ("rollout_len", "batch_size", "goal_traj_len", "num_workers")}}
-    if kind == "dreamer" and resolve and any(cfg["paths"].values()):
-        raise ValueError(f"dreamer does not use warmstart or expert data, set paths to None (got {cfg['paths']})")
+    if kind == "dreamer" and resolve and cfg["paths"]["warmstart"]:
+        raise ValueError(f"dreamer has no warmstart, set paths.warmstart to None (got {cfg['paths']['warmstart']!r})")
+    if kind == "dreamer" and resolve and cfg["paths"]["expert"]:
+        src = GameLake(cfg["lake"]).sources(cfg, resumed, pinned)
+        if not src["expert"]:
+            raise FileNotFoundError(f"expert data {cfg['paths']['expert']} is not pinned in the resumed run")
+        spec.update(sources=src, expert=src["expert"]["path"])
     if kind == "impala" and resolve:
         src = GameLake(cfg["lake"]).sources(cfg, resumed, pinned)
         spec.update(sources=src, **{k: v["path"] if v else None for k, v in src.items()})
