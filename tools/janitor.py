@@ -4,6 +4,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 import urllib.request
 
@@ -77,21 +78,50 @@ class Registry:
                 for line in f:
                     try:
                         e = json.loads(line)
-                        int(e['pid'])
-                        int(e['start'])
+                        e['pid'] = int(e['pid'])
+                        e['start'] = int(e['start'])
+                        if e.get('job') is not None and not isinstance(e['job'], str):
+                            continue
+                        fm = e.get('first_missing')
+                        if fm is not None and not (isinstance(fm, dict) and all(isinstance(v, (int, float)) for v in fm.values())):
+                            e.pop('first_missing')
+                        if not isinstance(e.get('added'), (int, float)):
+                            e['added'] = 0
                         out.append(e)
-                    except (ValueError, KeyError, TypeError):
+                    except (ValueError, KeyError, TypeError, AttributeError):
                         pass
         except FileNotFoundError:
             pass
         return out
 
+    @staticmethod
+    def merge(entries):
+        grouped = {}
+        for e in entries:
+            k = (e['pid'], e['start'])
+            if k not in grouped:
+                grouped[k] = dict(e)
+                grouped[k]['job'] = ','.join(dict.fromkeys(Registry.jobs(e))) or None
+                continue
+            g = grouped[k]
+            g['job'] = ','.join(dict.fromkeys(Registry.jobs(g) + Registry.jobs(e))) or None
+            g['added'] = min(g['added'], e['added'])
+            fm = dict(e.get('first_missing') or {})
+            fm.update(g.get('first_missing') or {})
+            if fm:
+                g['first_missing'] = fm
+        return list(grouped.values())
+
     def append(self, entry):
         fd = self.locked()
         try:
-            wfd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            wfd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
             try:
-                os.write(wfd, (json.dumps(entry) + '\n').encode())
+                size = os.fstat(wfd).st_size
+                prefix = b''
+                if size and os.pread(wfd, 1, size - 1) != b'\n':
+                    prefix = b'\n'
+                os.write(wfd, prefix + (json.dumps(entry) + '\n').encode())
             finally:
                 os.close(wfd)
         finally:
@@ -101,11 +131,20 @@ class Registry:
         fd = self.locked()
         try:
             entries = []
-            for e in self.load():
+            for e in self.merge(self.load()):
                 k = (e['pid'], e['start'])
                 if k in drops:
                     continue
-                entries.append(updates.get(k, e))
+                u = updates.get(k)
+                if u:
+                    u = dict(u)
+                    u['job'] = ','.join(dict.fromkeys(self.jobs(u) + self.jobs(e))) or None
+                    fm = {j: v for j, v in (u.get('first_missing') or {}).items() if j in self.jobs(u)}
+                    u.pop('first_missing', None)
+                    if fm:
+                        u['first_missing'] = fm
+                    e = u
+                entries.append(e)
             tmp = self.path + f'.tmp{os.getpid()}'
             with open(tmp, 'w') as f:
                 f.write(''.join(json.dumps(e) + '\n' for e in entries))
@@ -115,7 +154,7 @@ class Registry:
 
     @staticmethod
     def jobs(entry):
-        return [j for j in (entry.get('job') or '').split(',') if j]
+        return [j.strip() for j in (entry.get('job') or '').split(',') if j.strip()]
 
 
 class Killer:
@@ -139,7 +178,7 @@ class Killer:
             return True
         return bool(p.argv and re.search(self.config['protected_argv0_re'], os.path.basename(p.argv[0])))
 
-    def targets(self, entry, snap):
+    def targets(self, entry, snap, keep=()):
         root = snap.get(entry['pid'])
         if not root or root.start != entry['start']:
             return []
@@ -149,6 +188,8 @@ class Killer:
             children.setdefault(p.ppid, []).append(p)
         while queue:
             p = queue.pop(0)
+            if p.pid in keep and p.pid != entry['pid']:
+                continue
             if p.uid != os.getuid() or p.pid in self.ancestors or p.pid == os.getpid() or self.protected(p):
                 continue
             if p.state not in ('Z', 'X'):
@@ -202,16 +243,29 @@ class Janitor:
             pass
 
     def fetch_statuses(self):
-        try:
-            with urllib.request.urlopen(self.config['dashboard'].rstrip('/') + '/api/jobs/', timeout=self.config['http_timeout_s']) as r:
-                data = json.loads(r.read())
-            return {j['submission_id']: j['status'] for j in data if j.get('submission_id')}
-        except Exception as e:
-            self.log(f'status fetch failed: {type(e).__name__}')
+        box = []
+
+        def work():
+            try:
+                with urllib.request.urlopen(self.config['dashboard'].rstrip('/') + '/api/jobs/', timeout=self.config['http_timeout_s']) as r:
+                    data = json.loads(r.read())
+                box.append({j['submission_id']: j['status'] for j in data if j.get('submission_id')})
+            except Exception as e:
+                box.append(e)
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        t.join(self.config['http_timeout_s'])
+        if not box or isinstance(box[0], Exception):
+            self.log(f'status fetch failed: {type(box[0]).__name__ if box else "Timeout"}')
             return None
+        return box[0]
 
     def acquire(self):
-        self.lock_fd = os.open(self.config['lock_file'], os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            self.lock_fd = os.open(self.config['lock_file'], os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError:
+            return False
         try:
             fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -278,27 +332,34 @@ class Janitor:
         now = self.now()
         statuses = self.fetch()
         snap = Proc.snapshot()
-        entries = self.registry.load()
+        entries = self.registry.merge(self.registry.load())
         drops, updates, kept, killed = set(), {}, 0, 0
         self.log_zombies(snap, {e['pid'] for e in entries})
+        live, stale = [], []
         for e in entries:
-            key = (e['pid'], e['start'])
             p = snap.get(e['pid'])
             if not p or p.start != e['start']:
-                drops.add(key)
+                drops.add((e['pid'], e['start']))
                 self.log(f'drop dead pid={e["pid"]}')
-                continue
-            if self.should_kill(e, statuses, now):
-                tg = self.killer.targets(e, snap)
-                self.log(f'{"would kill" if self.config["dry_run"] else "kill"} pid={e["pid"]} job={e.get("job")} tree={[t.pid for t in tg]}')
-                if not self.config['dry_run']:
-                    killed += self.killer.kill(tg, self.log)
-                    drops.add(key)
-                    continue
+            elif self.should_kill(e, statuses, now):
+                stale.append(e)
+            else:
+                live.append(e)
+        keep = {e['pid'] for e in live}
+        for e in stale:
+            key = (e['pid'], e['start'])
+            tg = self.killer.targets(e, snap, keep)
+            self.log(f'{"would kill" if self.config["dry_run"] else "kill"} pid={e["pid"]} job={e.get("job")} tree={[t.pid for t in tg]}')
+            if self.config['dry_run']:
+                live.append(e)
+            else:
+                killed += self.killer.kill(tg, self.log)
+                drops.add(key)
+        for e in live:
             kept += 1
-            updates[key] = e
+            updates[(e['pid'], e['start'])] = e
         self.registry.apply(drops, updates)
-        remaining = len(entries) - len(drops)
+        remaining = len(self.registry.merge(self.registry.load()))
         active = statuses is not None and any(
             j.startswith(self.config['job_prefix']) and s in self.config['active'] for j, s in statuses.items())
         if remaining == 0 and statuses is not None and not active:
@@ -339,9 +400,19 @@ class Janitor:
     @classmethod
     def register(cls, pid, job=None, note='', config=None):
         cfg = dict(CONFIG, **(config or {}))
-        p = Proc.read(int(pid))
-        if not p:
+        try:
+            p = Proc.read(int(pid))
+        except ValueError:
             return None
+        if not p or p.pid <= 1 or p.uid != os.getuid() or Killer(cfg).protected(p):
+            return None
+        if job in (None, '', '-', 'null'):
+            job = None
+        else:
+            ids = [j.strip() for j in job.split(',')]
+            if not all(j.startswith(cfg['job_prefix']) and len(j) > len(cfg['job_prefix']) for j in ids):
+                return None
+            job = ','.join(ids)
         entry = {'pid': p.pid, 'start': p.start, 'job': job or None, 'added': time.time(), 'note': note}
         Registry(cfg['registry_file']).append(entry)
         return entry
@@ -349,7 +420,10 @@ class Janitor:
 
 if __name__ == '__main__':
     args = sys.argv[1:]
-    if args and args[0] == 'register' and len(args) >= 2:
-        job = args[2] if len(args) > 2 and args[2] not in ('-', 'null') else None
-        sys.exit(0 if Janitor.register(args[1], job, ' '.join(args[3:])) else 1)
-    Janitor().run()
+    if not args:
+        Janitor().run()
+    elif args[0] == 'register' and len(args) >= 2:
+        sys.exit(0 if Janitor.register(args[1], args[2] if len(args) > 2 else None, ' '.join(args[3:])) else 1)
+    else:
+        print('usage: janitor.py [register <pid> [job_id[,job_id]|-] [note...]]', file=sys.stderr)
+        sys.exit(2)
