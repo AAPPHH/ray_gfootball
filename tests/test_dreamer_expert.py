@@ -30,11 +30,11 @@ def synthetic_table():
         for i in range(n):
             obs = rng.random(fe.OBS_DIM).astype(np.float32)
             if ep == 0 and 5 <= i <= 14:
-                obs[88] = 0.95
+                obs[88:90] = [0.97, 0.0]
             if ep == 0 and i == 15:
                 obs[88:90] = 0.0
             if ep == 1 and 2 <= i <= 11:
-                obs[88] = -0.95
+                obs[88:90] = [-0.97, 0.0]
             if ep == 1 and i == 12:
                 obs[88:90] = 0.0
             for k, v in zip(ExpertGenerator.COLUMNS, (obs.tobytes(), int(rng.integers(fe.NUM_ACTIONS)), float(i == n - 1), int(np.argmax(obs[97:108])), ep, i, 1)):

@@ -110,7 +110,7 @@ DGX_D3 = copy.deepcopy(DGX_D1)
 DGX_D3.update({"preset": "DGX_D3", "dreamer": {**DGX_D1["dreamer"], "batch": 64, "model": {**DGX_D1["dreamer"]["model"], **FAST}}})
 DGX_D4 = copy.deepcopy(DGX_D2)
 DGX_D4.update({"preset": "DGX_D4", "dreamer": {**DGX_D2["dreamer"], "batch": 64, "model": {**DGX_D2["dreamer"]["model"], **FAST}}})
-# D5 expert rewards are recomputed from obs as scoring only (+1 goal, -1 conceded); checkpoint rewards are not in the expert data
+# D5 uses the dataset rewards when meta marks them verified (v3+), else recomputes from obs (+1 goal, -1 conceded)
 DGX_D5 = copy.deepcopy(DGX_D3)
 DGX_D5.update({"preset": "DGX_D5", "paths": {"warmstart": None, "expert": "lake:expert"},
                "dreamer": {**DGX_D3["dreamer"], "expert_frac": 0.25, "bc_lr": 1e-4, "log_keys": CONFIG["dreamer"]["log_keys"] + ["bc_loss", "bc_acc"]}})
@@ -362,7 +362,7 @@ def run(overrides: dict = None):
         out = store.write_dataset(fx["dataset"], table, {
             "source": f"fix_expert from {src['ref']} (v{src.get('version')})", "source_ref": src["ref"], "source_version": src.get("version"), "source_sha256": ExpertFixer.sha256(src["path"]),
             "rewards_verified": True, "reward_convention": "row t holds the reward of the action at row t; kickoff obs on row t+1",
-            "method": "goal = kickoff-centre ball transition (obs[88:90] near 0, not half-time, 30-step dedupe); +1 if ball x>0.9 in prior 10 rows else -1 if <-0.9; reward on the last row before the kickoff; score = cumulative goals for minus against through that row",
+            "method": "goal = kickoff-centre ball transition (obs[88:90] near 0, not half-time, 30-step dedupe); +1 if ball in goal mouth (|y|<0.1) with x>0.95 in prior 10 rows else -1 if x<-0.95; reward on the last row before the kickoff; score = cumulative goals for minus against through that row",
             "goals_per_episode": info["goals"], "episodes_reward_disagreed": info["disagree"], "episodes_changed": info["changed"], **stats})
         print(json.dumps({**stats, "dataset": {k: out[k] for k in ("name", "version")}}))
         return stats

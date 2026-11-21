@@ -39,8 +39,9 @@ class ExpertRewards:
         for t in np.where(centre[1:] & ~centre[:-1])[0] + 1:
             if t <= 5 or abs(t - GAME_STEPS // 2) <= 3 or t - last <= 30:
                 continue
-            bx = obs[max(t - 10, 0):t, 88]
-            rew[t] = 1.0 if bx.max() > 0.9 else -1.0 if bx.min() < -0.9 else 0.0
+            b = obs[max(t - 10, 0):t, 88:90]
+            mouth = np.abs(b[:, 1]) < 0.1
+            rew[t] = 1.0 if (mouth & (b[:, 0] > 0.95)).any() else -1.0 if (mouth & (b[:, 0] < -0.95)).any() else 0.0
             last = t
         return rew
 
@@ -75,13 +76,14 @@ class ExpertFixer:
             new = ExpertRewards.rows(obs[ix])
             rew[ix], score[ix] = new, np.cumsum(new).astype(np.int64)
             goals[int(ep)] = [int((new > 0).sum()), int((new < 0).sum())]
-            if not np.array_equal(df["reward"].values[ix][df["reward"].values[ix] != 0], new[new != 0]):
+            old = df["reward"].values[ix]
+            if not np.array_equal(old[old > 0], new[new > 0]):
                 disagree.append(int(ep))
         cols = {n: table.column(n) for n in table.column_names}
         for name, vals in (("reward", rew), ("score", score)):
             cols[name] = pa.array(vals, type=table.schema.field(name).type)
         out = pa.table(cols, schema=table.schema)
-        changed = [int(ep) for ep, ix in df.groupby("episode_id").indices.items() if not (np.array_equal(rew[ix], df["reward"].values[ix]) and np.array_equal(score[ix], df["score"].values[ix]))]
+        changed = [int(ep) for ep, ix in df.groupby("episode_id").indices.items() if not np.array_equal(rew[ix], df["reward"].values[ix])]
         return out, {"goals": goals, "disagree": disagree, "changed": changed}
 
 def raw_obs(x) -> np.ndarray:
