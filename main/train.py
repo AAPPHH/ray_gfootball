@@ -219,7 +219,8 @@ class LeagueTrainer:
         run_id = run_id or cfg.get("run_id") or self.store.new_run_id(cfg["agent"], cfg.get("preset") or "default")
         self.run = self.store.open(cfg, "train", run_id=run_id, resume_source=source)
         if not prior:
-            self.run.update_meta(sources=self.spec.get("sources"))
+            src = self.spec.get("sources") or {}
+            self.run.update_meta(sources=src, **({"expert_split": {"used": "all", "note": "online expert mixing, holdout not excluded"}} if src.get("expert") else {}))
         self.checkpoint_dir = self.run.run_dir
         self.current_rating = TS_ENV.create_rating(mu=25.0, sigma=8.333)
         self.league = PureLeague(
@@ -398,9 +399,10 @@ def run(overrides: dict = None):
         data = store.resolve_dataset(cfg["paths"]["expert"])
         if data is None:
             raise ValueError("bc mode needs paths.expert (e.g. 'lake:expert')")
+        split = ExpertSplit(**cfg["expert_split"])
+        info = split.info(read_table(data["path"])["episode_id"].to_pylist())
         with store.open({**cfg, "agent": "impala"}, "bc", streams=("metrics",)) as run:
-            split = ExpertSplit(**cfg["expert_split"])
-            run.update_meta(dataset={k: data.get(k) for k in ("ref", "name", "version", "path")}, expert_split=split.info(read_table(data["path"])["episode_id"].to_pylist()))
+            run.update_meta(dataset={k: data.get(k) for k in ("ref", "name", "version", "path")}, expert_split=info)
             BCWarmstart(agent_spec({**cfg, "agent": "impala"}, resolve=False), data["path"], run.ckpt_path("final"), log=lambda row: run.log("metrics", row), split=split, **cfg["bc"]).run()
             run.flush()
         return
@@ -424,9 +426,10 @@ def run(overrides: dict = None):
         data = store.resolve_dataset(c["dataset"])
         if data is None:
             raise ValueError("expert_acc needs expert_acc.dataset (e.g. 'lake:expert')")
+        split = ExpertSplit(**cfg["expert_split"])
+        info = split.info(read_table(data["path"])["episode_id"].to_pylist())
         with store.open({**cfg, "agent": source.kind}, "expert_acc", streams=("metrics",)) as run:
-            split = ExpertSplit(**cfg["expert_split"])
-            run.update_meta(source=source.info(), dataset={k: data.get(k) for k in ("ref", "name", "version", "path")}, expert_split=split.info(read_table(data["path"])["episode_id"].to_pylist()))
+            run.update_meta(source=source.info(), dataset={k: data.get(k) for k in ("ref", "name", "version", "path")}, expert_split=info)
             row = ExpertAccuracy(source.agent(cfg, c["model"]), data["path"], split).run()
             run.log("metrics", {"update": source.state.get("updates"), **row})
             run.flush()
@@ -461,10 +464,10 @@ def run(overrides: dict = None):
             raise ValueError("dreamer_pretrain mode needs paths.expert (e.g. 'lake:expert@4')")
         cfg["dreamer"].update(bc_lr=pre["bc_lr"], expert_frac=0.0)
         cfg["learner"]["num_workers"], cfg["dreamer"]["replay_cap"] = 1, 1
+        spec = agent_spec(cfg)
+        agent, split = make_agent(spec, learner=True), ExpertSplit(**cfg["expert_split"])
+        info = split.info(agent.expert.all_ids)
         with store.open(cfg, "dreamer_pretrain", streams=("metrics",)) as run:
-            spec = agent_spec(cfg)
-            agent, split = make_agent(spec, learner=True), ExpertSplit(**cfg["expert_split"])
-            info = split.info(agent.expert.all_ids)
             run.update_meta(dataset=spec["sources"]["expert"], expert_split=info)
             DreamerPretrain(agent, pre, run.ckpt_path("final"), split, {"dataset": spec["sources"]["expert"], "expert_split": info}, log=lambda row: run.log("metrics", row)).run()
             run.flush()
