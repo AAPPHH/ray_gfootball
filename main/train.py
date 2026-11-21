@@ -10,7 +10,7 @@ import torch
 import ray
 import deep_rl_architectures
 from agents import VTRACE, BCWarmstart, make_agent
-from football_env import GameLake, generate_expert
+from football_env import ExpertFixer, GameLake, generate_expert, read_table
 from league import TS_ENV, EvalRunner, PureLeague, SelfPlayWorker, StickyDispatcher
 
 HERE = Path(__file__).resolve().parent
@@ -59,6 +59,7 @@ CONFIG = {
         "ray_worker": {"num_cpus": 1, "num_gpus": 0, "memory": 2 * GIB},
         "teacher": {"deadzone": 0.01, "own_ball_dist": 0.03, "shot_dist": 0.3, "shot_x": 0.7, "shot_y": 0.2, "press_dist": 0.1, "pass_dist": 0.4, "slide_dist": 0.05, "slide_cooldown": 60, "sprint_dist": 0.25},
     },
+    "fix_expert": {"input": "lake:expert@2", "dataset": "expert"},
     "bc": {"epochs": 20, "batch_size": 512, "lr": 1e-3},
     "train_seconds": 24 * 3600,
     "log_every": 10,
@@ -351,6 +352,20 @@ def run(overrides: dict = None):
             BCWarmstart(agent_spec({**cfg, "agent": "impala"}, resolve=False), data["path"], run.ckpt_path("final"), log=lambda row: run.log("metrics", row), **cfg["bc"]).run()
             run.flush()
         return
+    if cfg["mode"] == "fix_expert":
+        fx = cfg["fix_expert"]
+        src = store.resolve_dataset(fx["input"])
+        table, info = ExpertFixer.fix(read_table(src["path"]))
+        goals = info["goals"].values()
+        stats = {"episodes": len(info["goals"]), "rows": table.num_rows, "goals_for": sum(g[0] for g in goals), "goals_against": sum(g[1] for g in goals),
+                 "num_changed": len(info["changed"]), "num_reward_disagreed": len(info["disagree"])}
+        out = store.write_dataset(fx["dataset"], table, {
+            "source": f"fix_expert from {src['ref']} (v{src.get('version')})", "source_ref": src["ref"], "source_version": src.get("version"), "source_sha256": ExpertFixer.sha256(src["path"]),
+            "rewards_verified": True, "reward_convention": "row t holds the reward of the action at row t; kickoff obs on row t+1",
+            "method": "goal = kickoff-centre ball transition (obs[88:90] near 0, not half-time, 30-step dedupe); +1 if ball x>0.9 in prior 10 rows else -1 if <-0.9; reward on the last row before the kickoff; score = cumulative goals for minus against through that row",
+            "goals_per_episode": info["goals"], "episodes_reward_disagreed": info["disagree"], "episodes_changed": info["changed"], **stats})
+        print(json.dumps({**stats, "dataset": {k: out[k] for k in ("name", "version")}}))
+        return stats
     if cfg["mode"] == "gen_expert":
         gen = cfg["expert_gen"]
         if gen["workers"] > 0:
