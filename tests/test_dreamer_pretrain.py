@@ -18,7 +18,7 @@ import train as tr
 from football_env import ExpertGenerator, GameLake
 
 MODEL = {"deter": 16, "hidden": 16, "units": 16, "stoch": 4, "discrete": 4, "horizon": 3, "bins": 31, "warmup": 1, "lr": 1e-3, "amp": None, "fast": False, "graph": False, "graph_ac": False}
-TINY = {"learner": {"num_workers": 1}, "dreamer": {"batch": 8, "T": 8, "prefill": 0, "train_ratio": 1, "device": "cpu", "model": MODEL},
+TINY = {"paths": {"expert": "lake:expert"}, "learner": {"num_workers": 1}, "dreamer": {"batch": 8, "T": 8, "prefill": 0, "train_ratio": 1, "device": "cpu", "model": MODEL},
         "dreamer_pretrain": {"wm_steps": 400, "ac_steps": 300, "ac_mode": "bc", "val_episodes": 3, "val_batches": 4, "bc_lr": 3e-3, "log_every": 20}}
 EPISODES = (40,) * 16
 
@@ -62,9 +62,10 @@ class DreamerPretrain(unittest.TestCase):
         self.assertEqual(ck["agent"], "dreamer")
         self.assertIn("optimizer", ck)
         rows = self.rows()
+        self.assertEqual(rows[0]["phase"], "init")
         self.assertEqual([r["phase"] for r in rows].count("wm"), TINY["dreamer_pretrain"]["wm_steps"] // TINY["dreamer_pretrain"]["log_every"])
         for k in ("dyn", "rep", "recon", "rew", "con"):
-            self.assertTrue(np.isfinite(rows[0][f"train_{k}"]) and np.isfinite(rows[0][f"val_{k}"]))
+            self.assertTrue(np.isfinite(rows[1][f"train_{k}"]) and np.isfinite(rows[0][f"val_{k}"]))
         self.assertIn("val_bc_acc", rows[-1])
 
     def rows(self):
@@ -126,7 +127,8 @@ class DreamerPretrain(unittest.TestCase):
         self.assertEqual(tr.CONFIG["paths"], {"warmstart": "lake:bc", "expert": "lake:expert"})
         self.assertEqual(tr.CONFIG["mode"], "train")
         d6, d5, d3 = (tr.RUNS[k] for k in ("DGX_D6", "DGX_D5", "DGX_D3"))
-        self.assertEqual(d6["paths"], {"warmstart": "lake:dreamer_pretrain", "expert": "lake:expert"})
+        self.assertEqual(d6["paths"], {"warmstart": "lake:dreamer_pretrain", "expert": "lake:expert@4"})
+        self.assertEqual(tr.RUNS["DGX_DP"]["paths"]["expert"], "lake:expert@4")
         self.assertEqual({k: v for k, v in d6.items() if k not in ("paths", "preset")}, {k: v for k, v in d5.items() if k not in ("paths", "preset")})
         self.assertEqual(d5["paths"], {"warmstart": None, "expert": "lake:expert"})
         self.assertNotIn("mode", d3)
@@ -141,9 +143,15 @@ class DreamerPretrain(unittest.TestCase):
         store = GameLake(lake)
         rid = store.metas()[-1]["run_id"]
         df = store.lake.read(rid, "metrics")
-        self.assertEqual(df["phase"].tolist(), ["wm", "wm", "ac"])
-        self.assertTrue(np.isfinite(df.filter(regex="^val_|^train_(dyn|rep|recon|rew|con)").to_numpy()).all())
+        self.assertEqual(df["phase"].tolist(), ["init", "wm", "wm", "ac"])
+        self.assertTrue(np.isfinite(df.iloc[1:].filter(regex="^val_|^train_(dyn|rep|recon|rew|con)").to_numpy()).all())
         self.assertTrue((store.lake.run_dir(rid) / "checkpoints" / "final.pt").is_file())
+
+    def test_missing_expert_fails_before_run_dir(self):
+        lake = tempfile.mkdtemp()
+        with self.assertRaisesRegex(ValueError, "paths.expert"):
+            tr.run({"mode": "dreamer_pretrain", "lake": lake, "dreamer": {"device": "cpu"}})
+        self.assertEqual(GameLake(lake).metas(), [])
 
     def test_bad_ac_mode(self):
         cfg = self.cfg_dp()
