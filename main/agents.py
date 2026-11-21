@@ -4,8 +4,6 @@ import time
 from pathlib import Path
 from typing import Optional
 import numpy as np
-import pyarrow as pa
-import pyarrow.compute as pc
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

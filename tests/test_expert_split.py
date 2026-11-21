@@ -96,13 +96,26 @@ class Shared(unittest.TestCase):
     def test_bc_excludes_holdout(self):
         seen = []
         orig = ag.ExpertDataset.__init__
-        ag.ExpertDataset.__init__ = lambda self, source: (orig(self, source), seen.append(fe.read_table(source).num_rows))[0]
+        ag.ExpertDataset.__init__ = lambda self, source: (orig(self, source), seen.append(sorted(set(fe.read_table(source)["episode_id"].to_pylist()))))[0]
         try:
             ag.BCWarmstart({"device": "cpu", **tr.agent_spec({**tr.CONFIG, "agent": "impala", "lake": self.lake}, resolve=False)}, self.store.resolve_dataset("lake:expert")["path"], os.path.join(self.lake, "x.pt"), epochs=1, split=ExpertSplit(**SPLIT)).run()
         finally:
             ag.ExpertDataset.__init__ = orig
         hold = ExpertSplit(**SPLIT).ids(range(len(LENS)))[1]
-        self.assertEqual(seen, [sum(LENS) - sum(LENS[i] for i in hold)])
+        self.assertEqual(seen, [[i for i in range(len(LENS)) if i not in hold]])
+
+
+class NoOrphanRuns(unittest.TestCase):
+    def test_invalid_split_opens_no_run(self):
+        lake = tempfile.mkdtemp()
+        GameLake(lake).write_dataset("expert", v4_table(), {"source": "test", "rewards_verified": True})
+        bad = {"val_episodes": len(LENS), "seed": 0}
+        cfgs = [tr.deep_merge(copy.deepcopy(tr.RUNS["DGX_DP"]), {**copy.deepcopy(TINY), "lake": lake, "expert_split": bad}),
+                {"mode": "bc", "lake": lake, "preset": "T", "paths": {"expert": "lake:expert", "warmstart": None}, "bc": {"epochs": 1, "batch_size": 16}, "expert_split": bad, "impala": {"device": "cpu"}}]
+        for cfg in cfgs:
+            with self.assertRaises(ValueError):
+                tr.run(cfg)
+        self.assertEqual(GameLake(lake).metas(), [])
 
 
 class MergedRewardPath(unittest.TestCase):
