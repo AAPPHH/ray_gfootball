@@ -815,6 +815,11 @@ class DreamerPretrain:
             self.tally(fn(self.batch(self.train, self.rng)))
             if i % self.cfg["log_every"] == 0 or i == n:
                 self.last = self.emit(phase)
+            if self.cfg["ckpt_every"] and self.step % self.cfg["ckpt_every"] == 0:
+                self.save(Path(self.save_path).with_name(f"ckpt_{self.step}.pt"))
+
+    def save(self, path):
+        self.agent.save(path, {"updates": self.step, "total_steps": 0, "total_matches": 0, "wall_s": 0.0, "rating_mu": 25.0, "rating_sigma": 8.333, "pretrain": {**self.cfg, **self.extra}})
 
     def wm_step(self, b) -> dict:
         return self.agent.model.learn(b) or {}
@@ -827,7 +832,7 @@ class DreamerPretrain:
         self.last = self.emit("init")
         self.tick("wm", self.cfg["wm_steps"], self.wm_step)
         self.tick("ac", self.cfg["ac_steps"], self.ac_step)
-        self.agent.save(self.save_path, {"updates": self.step, "total_steps": 0, "total_matches": 0, "wall_s": 0.0, "rating_mu": 25.0, "rating_sigma": 8.333, "pretrain": {**self.cfg, **self.extra}})
+        self.save(self.save_path)
         return self.last
 
 
