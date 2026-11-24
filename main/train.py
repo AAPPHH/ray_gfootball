@@ -52,7 +52,7 @@ CONFIG = {
             "trunc_decay": 0.99, "ens_boot": 0.8, "ens_graph": False,
         },
     ),
-    "dreamer_pretrain": {"wm_steps": 20000, "ac_steps": 5000, "ac_mode": "bc", "val_batches": 8, "bc_lr": 1e-3, "log_every": 100, "seed": 0},
+    "dreamer_pretrain": {"wm_steps": 20000, "ac_steps": 5000, "ac_mode": "bc", "val_batches": 8, "bc_lr": 1e-3, "log_every": 100, "ckpt_every": 1000, "seed": 0},
     "eval": {"every": 50, "greedy": False, "games": 50, "bots": ["bot_easy", "bot_medium", "bot_hard"], "torch_threads": 1,
              "actor": {"num_cpus": 1, "num_gpus": 0, "memory": 2 * GIB}},
     "expert_gen": {

@@ -139,7 +139,7 @@ class DreamerPretrain(unittest.TestCase):
     def test_cpu_smoke_from_dgx_dp(self):
         lake = tempfile.mkdtemp()
         GameLake(lake).write_dataset("expert", synthetic_table(), {"source": "test"})
-        over = {**copy.deepcopy(TINY), "lake": lake, "dreamer_pretrain": {**TINY["dreamer_pretrain"], "wm_steps": 20, "ac_steps": 10, "ac_mode": "bc+ac", "log_every": 10}}
+        over = {**copy.deepcopy(TINY), "lake": lake, "dreamer_pretrain": {**TINY["dreamer_pretrain"], "wm_steps": 20, "ac_steps": 10, "ac_mode": "bc+ac", "log_every": 10, "ckpt_every": 10}}
         tr.run(tr.deep_merge(copy.deepcopy(tr.RUNS["DGX_DP"]), over))
         store = GameLake(lake)
         rid = store.metas()[-1]["run_id"]
@@ -147,6 +147,7 @@ class DreamerPretrain(unittest.TestCase):
         self.assertEqual(df["phase"].tolist(), ["init", "wm", "wm", "ac"])
         self.assertTrue(np.isfinite(df.iloc[1:].filter(regex="^val_|^train_(dyn|rep|recon|rew|con)").to_numpy()).all())
         self.assertTrue((store.lake.run_dir(rid) / "checkpoints" / "final.pt").is_file())
+        self.assertEqual(sorted(p.name for p in (store.lake.run_dir(rid) / "checkpoints").glob("ckpt_*.pt")), ["ckpt_10.pt", "ckpt_20.pt", "ckpt_30.pt"])
 
     def test_missing_expert_fails_before_run_dir(self):
         lake = tempfile.mkdtemp()
