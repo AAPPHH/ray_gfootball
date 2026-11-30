@@ -320,13 +320,14 @@ class Agent:
         found = ckpt.get('agent', 'impala')
         if found != self.kind:
             raise ValueError(f"checkpoint {path} was written by agent {found!r}, current agent is {self.kind!r}; use a separate checkpoint_dir per agent")
-        self.check_features(ckpt, path)
+        self.check_features(ckpt, path, self.features)
         return ckpt
 
-    def check_features(self, ckpt: dict, path):
+    @staticmethod
+    def check_features(ckpt: dict, path, features: str):
         found = ckpt.get('features', 'v1')
-        if found != self.features:
-            raise ValueError(f"checkpoint {path} was trained with features {found!r}, current features are {self.features!r}")
+        if found != features:
+            raise ValueError(f"checkpoint {path} was trained with features {found!r}, current features are {features!r}")
 
 class ImpalaAgent(Agent):
     kind = "impala"
@@ -352,7 +353,7 @@ class ImpalaAgent(Agent):
             print(f"Loading warmstart from {warm}...")
             try:
                 warm_ckpt = torch.load(warm, map_location=self.device, weights_only=False)
-                self.check_features(warm_ckpt, warm)
+                self.check_features(warm_ckpt, warm, self.features)
                 self.model.load_state_dict(warm_ckpt['model'], strict=True)
             except (RuntimeError, KeyError) as e:
                 raise ValueError(f"warmstart {warm} does not match the network (d_model={spec['d_model']}, lstm_hidden={spec['lstm_hidden']}): {str(e)[:300]}") from e
