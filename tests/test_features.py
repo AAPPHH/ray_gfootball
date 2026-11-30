@@ -198,14 +198,75 @@ class FeatureThreading(unittest.TestCase):
         finally:
             core.env.close()
 
-    def test_expert_generator_threads_version(self):
-        gen = fe.ExpertGenerator({**tr.CONFIG["expert_gen"], "features": "v2"})
-        gen.envs["bot_easy"] = fe.FootballEnv(fe.BOT_ENVS["bot_easy"], 1, 0, features=gen.cfg.get("features", "v1"))
+    def test_expert_generator_has_no_version_key_and_env_default(self):
+        self.assertNotIn("features", tr.CONFIG["expert_gen"])
+        gen = fe.ExpertGenerator({**tr.CONFIG["expert_gen"], "max_steps": 3})
         try:
-            self.assertEqual(gen.envs["bot_easy"].features, "v2")
+            game = gen.play(0, "bot_easy")
+            self.assertEqual(gen.envs["bot_easy"].features, "v1")
+            self.assertEqual(len(game["rows"]), 3)
         finally:
             gen.close()
-        self.assertEqual(tr.CONFIG["expert_gen"]["features"], "v1")
+
+    def test_unknown_env_features_fails_in_agent_spec(self):
+        for kind in ("impala", "dreamer"):
+            with self.assertRaises(ValueError):
+                tr.agent_spec(self.cfg(kind, "v3"))
+
+    def test_bc_warmstart_threads_version_and_stores_it(self):
+        d = Path(tempfile.mkdtemp())
+        path = d / "e.parquet"
+        pq.write_table(synthetic_table(), path)
+        seen = []
+        orig = ag.ExpertDataset
+        class Spy(orig):
+            def __init__(self, source, features="v1"):
+                seen.append(features)
+                super().__init__(source, features)
+        ag.ExpertDataset = Spy
+        try:
+            for version in ("v1", "v2"):
+                spec = {"device": "cpu", **tr.agent_spec(self.cfg("impala", version), resolve=False)}
+                ag.BCWarmstart(spec, path, d / f"{version}.pt", epochs=1, batch_size=16).run()
+                self.assertEqual(torch.load(d / f"{version}.pt", weights_only=False)["features"], version)
+        finally:
+            ag.ExpertDataset = orig
+        self.assertEqual(seen, ["v1", "v2"])
+
+    def test_expert_accuracy_uses_agent_version(self):
+        path = Path(tempfile.mkdtemp()) / "e.parquet"
+        pq.write_table(synthetic_table(), path)
+        seen = []
+        origs = ag.ExpertDataset, ag.DreamerExpertReplay
+        class SpyData(origs[0]):
+            def __init__(self, source, features="v1"):
+                seen.append(features)
+                super().__init__(source, features)
+        class SpyReplay(origs[1]):
+            def __init__(self, source, T, features="v1"):
+                seen.append(features)
+                super().__init__(source, T, features)
+        ag.ExpertDataset, ag.DreamerExpertReplay = SpyData, SpyReplay
+        try:
+            for kind in ("impala", "dreamer"):
+                agent = ag.make_agent(tr.agent_spec(self.cfg(kind, "v2"), resolve=False), learner=True)
+                ag.ExpertAccuracy(agent, path, fe.ExpertSplit(val_episodes=1, seed=0)).run()
+        finally:
+            ag.ExpertDataset, ag.DreamerExpertReplay = origs
+        self.assertEqual(seen, ["v2", "v2"])
+
+    def test_league_member_weights_check_features(self):
+        d = Path(tempfile.mkdtemp())
+        spec = tr.agent_spec(self.cfg("impala", "v1"), resolve=False)
+        agent = ag.make_agent(spec)
+        path = d / "snap.pt"
+        agent.save_snapshot(path)
+        league = lg.PureLeague(d, spec)
+        league.add_snapshot("snap", str(path), agent.weights(), lg.TS_ENV.create_rating())
+        self.assertEqual(set(league.get_member_weights("snap")), set(agent.weights()))
+        league.spec = {**spec, "features": "v2"}
+        with self.assertRaises(ValueError):
+            league.get_member_weights("snap")
 
 
 class FeatureCheckpoints(unittest.TestCase):
@@ -249,6 +310,15 @@ class FeatureCheckpoints(unittest.TestCase):
         cfg = tr.deep_merge(copy.deepcopy(tr.CONFIG), {"lake": str(store.root)})
         self.assertEqual(tr.CheckpointSource(store, str(d / "new.pt")).spec(cfg)["features"], "v2")
         self.assertEqual(tr.CheckpointSource(store, str(d / "old.pt")).spec(cfg)["features"], "v1")
+
+    def test_checkpoint_source_spec_resolves_dreamer_version(self):
+        d = Path(tempfile.mkdtemp())
+        self.agent("dreamer", "v2").save(d / "dr.pt", {})
+        store = fe.GameLake(tempfile.mkdtemp())
+        cfg = tr.deep_merge(copy.deepcopy(tr.CONFIG), {"lake": str(store.root)})
+        src = tr.CheckpointSource(store, str(d / "dr.pt"))
+        self.assertEqual(src.kind, "dreamer")
+        self.assertEqual(src.spec(cfg)["features"], "v2")
 
 
 if __name__ == "__main__":
