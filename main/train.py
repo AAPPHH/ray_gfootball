@@ -24,7 +24,7 @@ CONFIG = {
     "lake": os.environ.get("GF_LAKE", "lake"),
     "paths": {"warmstart": "lake:bc", "expert": "lake:expert"},
     "min_free_cpus": 8,
-    "env": {"rewards": "scoring"},
+    "env": {"rewards": "scoring", "features": "v1"},
     "ray": {"address": "auto", "namespace": None, "worker": {"num_cpus": 1, "num_gpus": 0, "memory": 2 * GIB}, "env_vars": {"OMP_NUM_THREADS": "1"}},
     "learner": dict(
         num_workers=28, rollout_len=512, batch_size=64, goal_traj_len=128, driver_threads=4,
@@ -56,7 +56,7 @@ CONFIG = {
     "eval": {"every": 50, "greedy": False, "games": 50, "bots": ["bot_easy", "bot_medium", "bot_hard"], "torch_threads": 1,
              "actor": {"num_cpus": 1, "num_gpus": 0, "memory": 2 * GIB}},
     "expert_gen": {
-        "games": 80, "opponents": ["bot_easy"], "keep": "win", "max_steps": 3000, "workers": 0, "dataset": "expert",
+        "games": 80, "opponents": ["bot_easy"], "keep": "win", "max_steps": 3000, "workers": 0, "features": "v1", "dataset": "expert",
         "ray_worker": {"num_cpus": 1, "num_gpus": 0, "memory": 2 * GIB},
         "teacher": {"deadzone": 0.01, "own_ball_dist": 0.03, "shot_dist": 0.3, "shot_x": 0.7, "shot_y": 0.2, "press_dist": 0.1, "pass_dist": 0.4, "slide_dist": 0.05, "slide_cooldown": 60, "sprint_dist": 0.25},
     },
@@ -165,7 +165,7 @@ def deep_merge(base: dict, over: dict) -> dict:
 
 def agent_spec(cfg: dict, resolve: bool = True, resumed: bool = False, pinned: dict = None) -> dict:
     kind, l = cfg["agent"], cfg["learner"]
-    spec = {"agent": kind, **copy.deepcopy(cfg[kind]), **{k: l[k] for k in ("rollout_len", "batch_size", "goal_traj_len", "num_workers")}}
+    spec = {"agent": kind, "features": cfg["env"]["features"], **copy.deepcopy(cfg[kind]), **{k: l[k] for k in ("rollout_len", "batch_size", "goal_traj_len", "num_workers")}}
     warm = cfg["paths"]["warmstart"]
     if kind == "dreamer" and resolve and warm and is_ref(warm) and split_ref(warm)[0] != "dreamer_pretrain":
         raise ValueError(f"dreamer warmstart must be 'lake:dreamer_pretrain[@run_id]' or a checkpoint file (got {warm!r})")
@@ -202,6 +202,7 @@ class CheckpointSource:
 
     def spec(self, cfg: dict, model: dict = None) -> dict:
         base = deep_merge(copy.deepcopy(CONFIG), {"lake": cfg["lake"], **copy.deepcopy(self.meta.get("config") or {}), "agent": self.kind})
+        base["env"]["features"] = self.state.get("features", "v1")
         if model:
             base[self.kind] = deep_merge(base[self.kind], {"model": model} if self.kind == "dreamer" else model)
         return agent_spec(base, resolve=False)
