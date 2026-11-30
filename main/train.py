@@ -10,7 +10,7 @@ import torch
 import ray
 import deep_rl_architectures
 from agents import DREAMER_POLICY_KEYS, VTRACE, BCWarmstart, DreamerPretrain, ExpertAccuracy, make_agent
-from football_env import ExpertFixer, ExpertSplit, GameLake, generate_expert, is_ref, read_table, split_ref
+from football_env import ExpertFixer, FeatureEngineer, ExpertSplit, GameLake, generate_expert, is_ref, read_table, split_ref
 from league import TS_ENV, CheckpointEvaluator, EvalRunner, PureLeague, SelfPlayWorker, StickyDispatcher
 
 HERE = Path(__file__).resolve().parent
@@ -56,7 +56,7 @@ CONFIG = {
     "eval": {"every": 50, "greedy": False, "games": 50, "bots": ["bot_easy", "bot_medium", "bot_hard"], "torch_threads": 1,
              "actor": {"num_cpus": 1, "num_gpus": 0, "memory": 2 * GIB}},
     "expert_gen": {
-        "games": 80, "opponents": ["bot_easy"], "keep": "win", "max_steps": 3000, "workers": 0, "features": "v1", "dataset": "expert",
+        "games": 80, "opponents": ["bot_easy"], "keep": "win", "max_steps": 3000, "workers": 0, "dataset": "expert",
         "ray_worker": {"num_cpus": 1, "num_gpus": 0, "memory": 2 * GIB},
         "teacher": {"deadzone": 0.01, "own_ball_dist": 0.03, "shot_dist": 0.3, "shot_x": 0.7, "shot_y": 0.2, "press_dist": 0.1, "pass_dist": 0.4, "slide_dist": 0.05, "slide_cooldown": 60, "sprint_dist": 0.25},
     },
@@ -165,6 +165,8 @@ def deep_merge(base: dict, over: dict) -> dict:
 
 def agent_spec(cfg: dict, resolve: bool = True, resumed: bool = False, pinned: dict = None) -> dict:
     kind, l = cfg["agent"], cfg["learner"]
+    if cfg["env"]["features"] not in FeatureEngineer.VERSIONS:
+        raise ValueError(f"env.features must be one of {sorted(FeatureEngineer.VERSIONS)}, got {cfg['env']['features']!r}")
     spec = {"agent": kind, "features": cfg["env"]["features"], **copy.deepcopy(cfg[kind]), **{k: l[k] for k in ("rollout_len", "batch_size", "goal_traj_len", "num_workers")}}
     warm = cfg["paths"]["warmstart"]
     if kind == "dreamer" and resolve and warm and is_ref(warm) and split_ref(warm)[0] != "dreamer_pretrain":

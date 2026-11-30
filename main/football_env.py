@@ -284,7 +284,7 @@ class ExpertGenerator:
 
     def play(self, episode_id: int, opponent: str) -> dict:
         if opponent not in self.envs:
-            self.envs[opponent] = FootballEnv(BOT_ENVS[opponent], 1, 0, features=self.cfg.get("features", "v1"))
+            self.envs[opponent] = FootballEnv(BOT_ENVS[opponent], 1, 0)
         env = self.envs[opponent]
         self.teacher.reset()
         obs = env.reset()[0]
