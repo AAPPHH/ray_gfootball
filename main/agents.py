@@ -121,9 +121,10 @@ class Net(nn.Module):
         return actions, dist.log_prob(actions), self.value.denormalize(values_norm), hidden
 
 class ExpertBufferGPU:
-    def __init__(self, source, device: torch.device, window_len: int = 512):
+    def __init__(self, source, device: torch.device, window_len: int = 512, features: str = "v1"):
         self.device = device
         self.window_len = window_len
+        self.features = features
         self.num_episodes = 0
         self.episode_slices = []
         self.window_slices = []
@@ -139,7 +140,7 @@ class ExpertBufferGPU:
         active = df['active'].values.astype(np.int64)
         episode_ids = df['episode_id'].values
         print(f"Computing features for {len(obs_all)} samples...")
-        feat_all = np.array([FeatureEngineer.extract(o, a) for o, a in zip(obs_all, active)])
+        feat_all = np.array([FeatureEngineer.extract(o, a, self.features) for o, a in zip(obs_all, active)])
         unique_eps = np.unique(episode_ids)
         print(f"Processing {len(unique_eps)} episodes...")
         all_obs, all_feat, all_act, all_rew, all_done, all_prev_act = [], [], [], [], [], []
@@ -273,6 +274,8 @@ class Agent:
     kind = None
     rollout_fields = ()
 
+    features = property(lambda self: self.spec.get("features", "v1"))
+
     def attach(self, league):
         self.league = league
 
@@ -286,7 +289,7 @@ class Agent:
         self.model.load_state_dict({k: torch.from_numpy(v.copy()) for k, v in weights.items()}, strict=True)
 
     def save_snapshot(self, path):
-        torch.save({'model': self.policy_state(), 'agent': self.kind}, path)
+        torch.save({'model': self.policy_state(), 'agent': self.kind, 'features': self.features}, path)
 
     def act(self, obs, feat, prev_act, first, state, deterministic=False):
         raise NotImplementedError
@@ -304,7 +307,7 @@ class Agent:
         raise NotImplementedError
 
     def save(self, path, extra: dict):
-        torch.save({'model': self.model.state_dict(), 'optimizer': self.opt.state_dict(), 'agent': self.kind, **extra}, path)
+        torch.save({'model': self.model.state_dict(), 'optimizer': self.opt.state_dict(), 'agent': self.kind, 'features': self.features, **extra}, path)
 
     def load(self, path) -> dict:
         ckpt = self.read_checkpoint(path)
@@ -317,7 +320,13 @@ class Agent:
         found = ckpt.get('agent', 'impala')
         if found != self.kind:
             raise ValueError(f"checkpoint {path} was written by agent {found!r}, current agent is {self.kind!r}; use a separate checkpoint_dir per agent")
+        self.check_features(ckpt, path)
         return ckpt
+
+    def check_features(self, ckpt: dict, path):
+        found = ckpt.get('features', 'v1')
+        if found != self.features:
+            raise ValueError(f"checkpoint {path} was trained with features {found!r}, current features are {self.features!r}")
 
 class ImpalaAgent(Agent):
     kind = "impala"
@@ -342,14 +351,16 @@ class ImpalaAgent(Agent):
                 raise FileNotFoundError(f"warmstart {warm} not found")
             print(f"Loading warmstart from {warm}...")
             try:
-                self.model.load_state_dict(torch.load(warm, map_location=self.device, weights_only=False)['model'], strict=True)
+                warm_ckpt = torch.load(warm, map_location=self.device, weights_only=False)
+                self.check_features(warm_ckpt, warm)
+                self.model.load_state_dict(warm_ckpt['model'], strict=True)
             except (RuntimeError, KeyError) as e:
                 raise ValueError(f"warmstart {warm} does not match the network (d_model={spec['d_model']}, lstm_hidden={spec['lstm_hidden']}): {str(e)[:300]}") from e
             self.warmstarted = True
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=spec["lr"], eps=1e-5)
         self.scaler = GradScaler('cuda')
         expert = spec.get("expert")
-        self.expert = ExpertBufferGPU(expert, self.device, spec["rollout_len"]) if expert else None
+        self.expert = ExpertBufferGPU(expert, self.device, spec["rollout_len"], self.features) if expert else None
         self.golden = GoldenMemoryGPU(spec["golden_capacity"], spec["golden_max_uses"], spec["goal_traj_len"], self.device)
 
     def act(self, obs, feat, prev_act, first, state, deterministic=False):
@@ -484,7 +495,7 @@ class ImpalaAgent(Agent):
     opt = property(lambda self: self.optimizer)
 
 class DreamerExpertReplay(Replay):
-    def __init__(self, source, T: int):
+    def __init__(self, source, T: int, features: str = "v1"):
         df = read_table(source).to_pandas().sort_values(["episode_id", "step"], kind="stable").reset_index(drop=True)
         eps = [ix for ix in df.groupby("episode_id", sort=True).indices.values() if len(ix) + 1 >= T]
         if not eps:
@@ -498,7 +509,7 @@ class DreamerExpertReplay(Replay):
             obs = np.stack([np.frombuffer(b, dtype=np.float32) for b in part["obs"]])
             if obs.shape[1] != OBS_DIM:
                 raise ValueError(f"expert obs width {obs.shape[1]} != {OBS_DIM}")
-            feat = FeatureEngineer.extract(obs, part["active"].values.astype(np.int64))
+            feat = FeatureEngineer.extract(obs, part["active"].values.astype(np.int64), features)
             n = len(ix)
             d = self.data
             d["obs"][e, :n] = np.concatenate([obs, feat], axis=1)
@@ -554,7 +565,7 @@ class DreamerAgent(Agent):
             self.n_expert = max(1, round(frac * spec["batch"])) if frac > 0.0 else spec["batch"] // 4 or 1
             if self.n_expert >= spec["batch"]:
                 raise ValueError(f"expert rows {self.n_expert} must be below batch {spec['batch']}")
-            self.expert = DreamerExpertReplay(spec["expert"], spec["T"])
+            self.expert = DreamerExpertReplay(spec["expert"], spec["T"], self.features)
             self.mix = frac > 0.0
             if self.bc_lr > 0.0:
                 self.bc_opt = torch.optim.Adam(self.model.actor.parameters(), lr=self.bc_lr)
@@ -675,12 +686,12 @@ class DreamerAgent(Agent):
     opt = property(lambda self: self.model.opt)
 
 class ExpertDataset(Dataset):
-    def __init__(self, source):
+    def __init__(self, source, features: str = "v1"):
         df = read_table(source).to_pandas()
         self.obs = np.array([np.frombuffer(b, dtype=np.float32) for b in df['obs']])
         self.actions = df['action'].values.astype(np.int64)
         self.active = df['active'].values.astype(np.int64)
-        self.feat = np.array([FeatureEngineer.extract(o, a) for o, a in zip(self.obs, self.active)])
+        self.feat = np.array([FeatureEngineer.extract(o, a, features) for o, a in zip(self.obs, self.active)])
 
     def __len__(self):
         return len(self.obs)
@@ -714,7 +725,7 @@ class BCWarmstart:
 
     def run(self):
         table = read_table(self.source)
-        dataset = ExpertDataset(self.split.table(table)[0] if self.split else table)
+        dataset = ExpertDataset(self.split.table(table)[0] if self.split else table, self.spec.get("features", "v1"))
         n_train = int(len(dataset) * 0.9)
         train_set, val_set = torch.utils.data.random_split(dataset, [n_train, len(dataset) - n_train])
         train_loader = DataLoader(train_set, batch_size=self.batch_size, shuffle=True, num_workers=0)
@@ -731,7 +742,7 @@ class BCWarmstart:
                 self.log({"epoch": epoch + 1, "train_loss": tr_loss, "train_acc": tr_acc, "val_loss": val_loss, "val_acc": val_acc})
             if val_acc > best:
                 best = val_acc
-                torch.save({'model': model.state_dict(), 'val_acc': val_acc, 'epoch': epoch + 1}, self.save_path)
+                torch.save({'model': model.state_dict(), 'val_acc': val_acc, 'epoch': epoch + 1, 'features': self.spec.get("features", "v1")}, self.save_path)
         print(f"best val acc {best:.1f}% saved to {self.save_path}")
         return model, val_acc
 
@@ -746,7 +757,7 @@ class ExpertAccuracy:
         return {"agent": self.agent.kind, "episodes": len(self.keep), "n": total, "top1": 100.0 * correct / max(total, 1), "ce": loss / max(total, 1)}
 
     def _impala(self):
-        data, loss, correct = ExpertDataset(self.table), 0.0, 0
+        data, loss, correct = ExpertDataset(self.table, self.agent.features), 0.0, 0
         with torch.no_grad():
             for i in range(0, len(data), 2048):
                 sl = slice(i, i + 2048)
@@ -757,7 +768,7 @@ class ExpertAccuracy:
         return loss, correct, len(data)
 
     def _dreamer(self):
-        m, replay = self.agent.model, DreamerExpertReplay(self.table, 2)
+        m, replay = self.agent.model, DreamerExpertReplay(self.table, 2, self.agent.features)
         loss, correct, total = 0.0, 0, 0
         with torch.no_grad():
             for e in range(replay.episodes):

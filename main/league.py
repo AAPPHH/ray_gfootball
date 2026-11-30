@@ -433,7 +433,7 @@ class SelfPlayCore:
             return False
         if self.env is not None:
             self.env.close()
-        self.env = FootballEnv(env_name, left, right, rewards)
+        self.env = FootballEnv(env_name, left, right, rewards, self.spec.get("features", "v1"))
         return True
 
     def _reset(self):

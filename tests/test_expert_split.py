@@ -96,7 +96,7 @@ class Shared(unittest.TestCase):
     def test_bc_excludes_holdout(self):
         seen = []
         orig = ag.ExpertDataset.__init__
-        ag.ExpertDataset.__init__ = lambda self, source: (orig(self, source), seen.append(sorted(set(fe.read_table(source)["episode_id"].to_pylist()))))[0]
+        ag.ExpertDataset.__init__ = lambda self, source, *a: (orig(self, source, *a), seen.append(sorted(set(fe.read_table(source)["episode_id"].to_pylist()))))[0]
         try:
             ag.BCWarmstart({"device": "cpu", **tr.agent_spec({**tr.CONFIG, "agent": "impala", "lake": self.lake}, resolve=False)}, self.store.resolve_dataset("lake:expert")["path"], os.path.join(self.lake, "x.pt"), epochs=1, split=ExpertSplit(**SPLIT)).run()
         finally:
