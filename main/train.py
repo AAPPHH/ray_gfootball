@@ -10,7 +10,7 @@ import torch
 import ray
 import deep_rl_architectures
 from agents import DREAMER_POLICY_KEYS, VTRACE, BCWarmstart, DreamerPretrain, ExpertAccuracy, make_agent
-from football_env import ExpertFixer, ExpertSplit, GameLake, generate_expert, is_ref, read_table, split_ref
+from football_env import ExpertFixer, FeatureEngineer, ExpertSplit, GameLake, generate_expert, is_ref, read_table, split_ref
 from league import TS_ENV, CheckpointEvaluator, EvalRunner, PureLeague, SelfPlayWorker, StickyDispatcher
 
 HERE = Path(__file__).resolve().parent
@@ -24,7 +24,7 @@ CONFIG = {
     "lake": os.environ.get("GF_LAKE", "lake"),
     "paths": {"warmstart": "lake:bc", "expert": "lake:expert"},
     "min_free_cpus": 8,
-    "env": {"rewards": "scoring"},
+    "env": {"rewards": "scoring", "features": "v1"},
     "ray": {"address": "auto", "namespace": None, "worker": {"num_cpus": 1, "num_gpus": 0, "memory": 2 * GIB}, "env_vars": {"OMP_NUM_THREADS": "1"}},
     "learner": dict(
         num_workers=28, rollout_len=512, batch_size=64, goal_traj_len=128, driver_threads=4,
@@ -165,7 +165,9 @@ def deep_merge(base: dict, over: dict) -> dict:
 
 def agent_spec(cfg: dict, resolve: bool = True, resumed: bool = False, pinned: dict = None) -> dict:
     kind, l = cfg["agent"], cfg["learner"]
-    spec = {"agent": kind, **copy.deepcopy(cfg[kind]), **{k: l[k] for k in ("rollout_len", "batch_size", "goal_traj_len", "num_workers")}}
+    if cfg["env"]["features"] not in FeatureEngineer.VERSIONS:
+        raise ValueError(f"env.features must be one of {sorted(FeatureEngineer.VERSIONS)}, got {cfg['env']['features']!r}")
+    spec = {"agent": kind, "features": cfg["env"]["features"], **copy.deepcopy(cfg[kind]), **{k: l[k] for k in ("rollout_len", "batch_size", "goal_traj_len", "num_workers")}}
     warm = cfg["paths"]["warmstart"]
     if kind == "dreamer" and resolve and warm and is_ref(warm) and split_ref(warm)[0] != "dreamer_pretrain":
         raise ValueError(f"dreamer warmstart must be 'lake:dreamer_pretrain[@run_id]' or a checkpoint file (got {warm!r})")
@@ -202,6 +204,7 @@ class CheckpointSource:
 
     def spec(self, cfg: dict, model: dict = None) -> dict:
         base = deep_merge(copy.deepcopy(CONFIG), {"lake": cfg["lake"], **copy.deepcopy(self.meta.get("config") or {}), "agent": self.kind})
+        base["env"]["features"] = self.state.get("features", "v1")
         if model:
             base[self.kind] = deep_merge(base[self.kind], {"model": model} if self.kind == "dreamer" else model)
         return agent_spec(base, resolve=False)
