@@ -111,11 +111,14 @@ def raw_obs(x) -> np.ndarray:
     return np.array(x).flatten()[:OBS_DIM].astype(np.float32)
 
 class FeatureEngineer:
+    VERSIONS = {"v1": (slice(98, 105), slice(105, 115)), "v2": (slice(108, 115), None)}
     GOAL = np.array([1.0, 0.0], dtype=np.float32)
     OWN_GOAL = np.array([-1.0, 0.0], dtype=np.float32)
 
     @staticmethod
-    def extract(obs: np.ndarray, active_idx: int = None) -> np.ndarray:
+    def extract(obs: np.ndarray, active_idx: int = None, version: str = "v1") -> np.ndarray:
+        if version not in FeatureEngineer.VERSIONS:
+            raise ValueError(f"features must be one of {sorted(FeatureEngineer.VERSIONS)}, got {version!r}")
         squeeze = obs.ndim == 1
         if squeeze:
             obs = obs.reshape(1, -1)
@@ -128,7 +131,9 @@ class FeatureEngineer:
         right_dir = obs[:, 66:88].reshape(B, 11, 2)
         ball_pos, ball_z, ball_dir = obs[:, 88:90], obs[:, 90:91], obs[:, 91:94]
         ball_owned_team = np.argmax(obs[:, 94:97], axis=1) - 1
-        game_mode, sticky = obs[:, 98:105], obs[:, 105:115]
+        mode_cols, sticky_cols = FeatureEngineer.VERSIONS[version]
+        game_mode = obs[:, mode_cols]
+        sticky = obs[:, sticky_cols] if sticky_cols else np.zeros((B, 10), dtype=np.float32)
         if active_idx is None:
             active_idx = np.argmax(obs[:, 97:108], axis=1)
         elif isinstance(active_idx, int):
@@ -197,8 +202,9 @@ class FeatureEngineer:
         return feat[0] if squeeze else feat
 
 class FootballEnv:
-    def __init__(self, env_name: str, left: int, right: int, rewards: str = "scoring"):
+    def __init__(self, env_name: str, left: int, right: int, rewards: str = "scoring", features: str = "v1"):
         self.key = (env_name, left, right, rewards)
+        self.features = features
         self.right = right
         self.env = football_env.create_environment(
             env_name=env_name, representation="simple115v2",
@@ -212,9 +218,9 @@ class FootballEnv:
             if len(raw) != 2:
                 raise ValueError(f"expected 2 agent observations, got {len(raw)}")
             own, opp = raw_obs(raw[0]), raw_obs(raw[1])
-            return own, FeatureEngineer.extract(own), opp, FeatureEngineer.extract(opp)
+            return own, FeatureEngineer.extract(own, None, self.features), opp, FeatureEngineer.extract(opp, None, self.features)
         own = raw_obs(raw)
-        return own, FeatureEngineer.extract(own), None, None
+        return own, FeatureEngineer.extract(own, None, self.features), None, None
 
     def reset(self):
         return self._views(self.env.reset())

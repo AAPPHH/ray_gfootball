@@ -213,6 +213,8 @@ def render_episode(checkpoint_path: str, output_dir: str, d_model: int = 512,
     print(f"Loading checkpoint: {checkpoint_path}")
     model = Net(d_model=d_model, lstm_hidden=lstm_hidden).to(device)
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    if ckpt.get('features', 'v1') != 'v1':
+        raise ValueError(f"checkpoint {checkpoint_path} was trained with features {ckpt['features']!r}, this script only supports 'v1'")
     model.load_state_dict(ckpt['model'], strict=False)
     model.eval()
     

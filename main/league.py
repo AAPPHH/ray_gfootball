@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import trueskill
 import ray
-from agents import make_agent
+from agents import Agent, make_agent
 from football_env import BOT_CONFIGS, BOT_ENVS, BUILTIN_BOTS, FEATURE_DIM, NO_ACTION, NUM_ACTIONS, OBS_DIM, SELFPLAY_ENV, GAME_STEPS, FootballEnv, goal_event
 
 trueskill.setup(backend='mpmath')
@@ -289,6 +289,7 @@ class PureLeague:
             return None
         if member.weights_path and Path(member.weights_path).exists():
             ckpt = torch.load(member.weights_path, map_location='cpu', weights_only=False)
+            Agent.check_features(ckpt, member.weights_path, self.spec.get("features", "v1"))
             return {k: v.numpy() for k, v in ckpt['model'].items()}
         return None
 
@@ -433,7 +434,7 @@ class SelfPlayCore:
             return False
         if self.env is not None:
             self.env.close()
-        self.env = FootballEnv(env_name, left, right, rewards)
+        self.env = FootballEnv(env_name, left, right, rewards, self.spec.get("features", "v1"))
         return True
 
     def _reset(self):
