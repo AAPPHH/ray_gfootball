@@ -16,6 +16,9 @@ CONFIG = {
     "games": 9,
     "seed": 0,
     "greedy": False,
+    "mode": "3d",
+    "resolution": 1280,
+    "font": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "workers": 9,
     "out_dir": ROOT / "lake" / "videos",
     "name": "dreamer_D15_ckpt550_vs_hard",
@@ -95,19 +98,29 @@ class GameRecorder:
         run = copy.deepcopy(train.CONFIG)
         source = train.CheckpointSource(train.GameLake(run["lake"]), cfg["ckpt"])
         self.agent = source.agent(run)
-        self.env = FootballEnv(BOT_ENVS[cfg["bot"]], 1, 0, "scoring", source.state.get("features", "v1"))
+        self.make_env = lambda logdir: FootballEnv(BOT_ENVS[cfg["bot"]], 1, 0, "scoring", source.state.get("features", "v1"), **self.options(logdir))
         self.pitch = Pitch(cfg["cell"])
+
+    def options(self, logdir):
+        if self.cfg["mode"] != "3d":
+            return {}
+        return {"render": True, "write_video": True, "write_full_episode_dumps": True, "logdir": str(logdir), "dump_frequency": 1,
+                "other_config_options": {"video_quality_level": 1, "render_resolution_x": self.cfg["resolution"]}}
 
     def play(self, index, path):
         np.random.seed(self.cfg["seed"] + index)
         torch.manual_seed(self.cfg["seed"] + index)
+        flat = self.cfg["mode"] != "3d"
+        logdir = Path(path).with_suffix("")
+        self.env = self.make_env(logdir)
         obs, feat, _, _ = self.env.reset()
         act, state, first, score = 19, None, True, [0, 0]
-        writer = FfmpegWriter(self.cfg, path, self.cfg["cell"])
+        writer = FfmpegWriter(self.cfg, path, self.cfg["cell"]) if flat else None
         name = f"GAME {index + 1}"
         for t in range(self.steps + 5):
             minute = min(90, t * 90 // self.steps)
-            writer.write(self.pitch.draw(obs, f"{name}   DREAMER {score[0]} - {score[1]} {self.cfg['bot'].upper()}   {minute:02d}'", ""))
+            if flat:
+                writer.write(self.pitch.draw(obs, f"{name}   DREAMER {score[0]} - {score[1]} {self.cfg['bot'].upper()}   {minute:02d}'", ""))
             act, _, _, state = self.agent.act(obs, feat, act, first, state, self.cfg["greedy"])
             first = False
             obs, feat, _, _, rew, done = self.env.step([act])
@@ -116,12 +129,14 @@ class GameRecorder:
             score[1] += event < 0
             if done:
                 break
+        self.env.close()
+        if not flat:
+            return score
         verdict = "WIN" if score[0] > score[1] else "DRAW" if score[0] == score[1] else "LOSS"
         final = self.pitch.draw(obs, f"{name}   DREAMER {score[0]} - {score[1]} {self.cfg['bot'].upper()}   FT", verdict)
         for _ in range(self.cfg["hold_seconds"] * self.cfg["fps"]):
             writer.write(final)
         writer.close()
-        self.env.close()
         return score
 
 
@@ -134,14 +149,15 @@ class Grid:
     def __init__(self, cfg):
         self.cfg = cfg
 
-    def build(self, videos, output):
+    def build(self, videos, labels, output):
         c = self.cfg
         cols, rows = c["grid"]
         cw, ch = c["cell"]
         layout = "|".join(f"{(i % cols) * cw}_{(i // cols) * ch}" for i in range(len(videos)))
         inputs = [a for v in videos for a in ("-i", str(v))]
-        labels = "".join(f"[{i}:v]" for i in range(len(videos)))
-        fc = f"{labels}xstack=inputs={len(videos)}:layout={layout}[g];[g]scale={c['final'][0]}:{c['final'][1]}:flags=lanczos[out]"
+        cells = ";".join(f"[{i}:v]scale={cw}:{ch},setsar=1,drawtext=fontfile={c['font']}:text='{t}':x=(w-text_w)/2:y=h-60:fontsize=40:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=10[c{i}]" for i, t in enumerate(labels))
+        stack = "".join(f"[c{i}]" for i in range(len(videos)))
+        fc = f"{cells};{stack}xstack=inputs={len(videos)}:layout={layout}[g];[g]scale={c['final'][0]}:{c['final'][1]}:flags=lanczos[out]"
         cmd = [c["ffmpeg"], "-y", "-loglevel", "error", *inputs, "-filter_complex", fc, "-map", "[out]", *c["encode"], "-threads", str(c["grid_threads"]), "-movflags", "+faststart", str(output)]
         subprocess.run(cmd, check=True)
 
@@ -151,11 +167,13 @@ def main(cfg=CONFIG):
     parts = out / f"{cfg['name']}_parts"
     parts.mkdir(parents=True, exist_ok=True)
     jobs = [(cfg, i, parts / f"game_{i + 1}.mp4") for i in range(cfg["games"])]
-    with get_context("spawn").Pool(cfg["workers"]) as pool:
+    with get_context("spawn").Pool(cfg["workers"], maxtasksperchild=1) as pool:
         scores = dict(pool.imap_unordered(render_game, jobs))
-    for i in sorted(scores):
-        print(f"game {i + 1}: {scores[i][0]}-{scores[i][1]}")
-    Grid(cfg).build([j[2] for j in jobs], out / f"{cfg['name']}_grid.mp4")
+    videos = [j[2] if cfg["mode"] != "3d" else next(j[2].with_suffix("").glob("*.avi")) for j in jobs]
+    labels = [f"GAME {i + 1}   {scores[i][0]} - {scores[i][1]}" for i in range(cfg["games"])]
+    for label in labels:
+        print(label)
+    Grid(cfg).build(videos, labels, out / f"{cfg['name']}_grid.mp4")
 
 
 if __name__ == "__main__":
