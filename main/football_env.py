@@ -202,7 +202,7 @@ class FeatureEngineer:
         return feat[0] if squeeze else feat
 
 class FootballEnv:
-    def __init__(self, env_name: str, left: int, right: int, rewards: str = "scoring", features: str = "v1"):
+    def __init__(self, env_name: str, left: int, right: int, rewards: str = "scoring", features: str = "v1", **options):
         self.key = (env_name, left, right, rewards)
         self.features = features
         self.right = right
@@ -210,7 +210,7 @@ class FootballEnv:
             env_name=env_name, representation="simple115v2",
             number_of_left_players_agent_controls=left,
             number_of_right_players_agent_controls=right,
-            rewards=rewards, render=False
+            rewards=rewards, **{"render": False, **options}
         )
 
     def _views(self, raw):
