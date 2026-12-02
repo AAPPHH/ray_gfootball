@@ -30,6 +30,8 @@ CONFIG = {
     "final": (3840, 2160),
     "encode": ["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"],
     "grid_threads": 9,
+    "labels": False,
+    "replay": True,
 }
 
 COLORS = {"bg": (34, 90, 40), "line": (230, 230, 230), "own": (255, 140, 40), "opp": (50, 50, 230), "ball": (40, 220, 250), "text": (255, 255, 255), "bar": (20, 20, 20)}
@@ -155,7 +157,8 @@ class Grid:
         cw, ch = c["cell"]
         layout = "|".join(f"{(i % cols) * cw}_{(i // cols) * ch}" for i in range(len(videos)))
         inputs = [a for v in videos for a in ("-i", str(v))]
-        cells = ";".join(f"[{i}:v]scale={cw}:{ch},setsar=1,drawtext=fontfile={c['font']}:text='{t}':x=(w-text_w)/2:y=h-60:fontsize=40:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=10[c{i}]" for i, t in enumerate(labels))
+        text = lambda t: f",drawtext=fontfile={c['font']}:text='{t}':x=(w-text_w)/2:y=h-60:fontsize=40:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=10" if t else ""
+        cells = ";".join(f"[{i}:v]scale={cw}:{ch},setsar=1{text(t)}[c{i}]" for i, t in enumerate(labels))
         stack = "".join(f"[c{i}]" for i in range(len(videos)))
         fc = f"{cells};{stack}xstack=inputs={len(videos)}:layout={layout}[g];[g]scale={c['final'][0]}:{c['final'][1]}:flags=lanczos[out]"
         cmd = [c["ffmpeg"], "-y", "-loglevel", "error", *inputs, "-filter_complex", fc, "-map", "[out]", *c["encode"], "-threads", str(c["grid_threads"]), "-movflags", "+faststart", str(output)]
@@ -167,12 +170,13 @@ def main(cfg=CONFIG):
     parts = out / f"{cfg['name']}_parts"
     parts.mkdir(parents=True, exist_ok=True)
     jobs = [(cfg, i, parts / f"game_{i + 1}.mp4") for i in range(cfg["games"])]
-    with get_context("spawn").Pool(cfg["workers"], maxtasksperchild=1) as pool:
-        scores = dict(pool.imap_unordered(render_game, jobs))
+    if cfg["replay"]:
+        with get_context("spawn").Pool(cfg["workers"], maxtasksperchild=1) as pool:
+            scores = dict(pool.imap_unordered(render_game, jobs))
+        for i in range(cfg["games"]):
+            print(f"GAME {i + 1}   {scores[i][0]} - {scores[i][1]}")
     videos = [j[2] if cfg["mode"] != "3d" else next(j[2].with_suffix("").glob("*.avi")) for j in jobs]
-    labels = [f"GAME {i + 1}   {scores[i][0]} - {scores[i][1]}" for i in range(cfg["games"])]
-    for label in labels:
-        print(label)
+    labels = [f"GAME {i + 1}   {scores[i][0]} - {scores[i][1]}" if cfg["labels"] and cfg["replay"] else "" for i in range(cfg["games"])]
     Grid(cfg).build(videos, labels, out / f"{cfg['name']}_grid.mp4")
 
 
