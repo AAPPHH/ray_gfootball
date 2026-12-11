@@ -1,13 +1,13 @@
-# GFootball IMPALA League — Self-Play with TrueSkill Matchmaking
+# GFootball League — IMPALA and DreamerV3 with TrueSkill Self-Play
 
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.12-blue)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.x-red)](https://pytorch.org/)
 [![Google Research Football](https://img.shields.io/badge/Env-GFootball-0a9d57)](https://github.com/google-research/football)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](#license)
 
-> Trains an 11v11 Google Research Football agent using **IMPALA + V-trace**,
-> **TrueSkill-based League Play**, **Self-Imitation Learning**, and
-> **Behavioral Cloning Warmstart** — completely from scratch to beating the Hard Bot.
+> Trains an 11v11 Google Research Football agent with **TrueSkill-based League Play**.
+> The IMPALA baseline (`legacy/`) uses **V-trace**, **Self-Imitation Learning** and a
+> **Behavioral Cloning Warmstart**; the modular pipeline (`main/`) adds **DreamerV3 with
+> expert pretraining**, which reaches 86 % points against the Hard Bot (see below).
 
 ---
 
@@ -34,11 +34,12 @@
 ## Project Structure
 
 ```
-main/
-├── feature_engineer.py   # IMPALA baseline: 93-dim feature extraction from 115-dim observations
-├── net.py                # IMPALA baseline: Encoder-LSTM-Policy/Value network with PopArt
-├── bc_train.py           # IMPALA baseline: Behavioral Cloning trainer (warmstart)
-├── league_learner.py     # IMPALA baseline: League training orchestrator
+legacy/                   # IMPALA baseline from the demo video
+├── feature_engineer.py   # 93-dim feature extraction from 115-dim observations
+├── net.py                # Encoder-LSTM-Policy/Value network with PopArt
+├── bc_train.py           # Behavioral Cloning trainer (warmstart)
+└── league_learner.py     # IMPALA League training orchestrator
+main/                     # modular pipeline (IMPALA and Dreamer)
 ├── football_env.py       # Env, bots, features (v1/v2), lake runs, datasets, lake: references
 ├── league.py             # TrueSkill league, workers, evaluator
 ├── agents.py             # Agent interface, IMPALA, Dreamer, BC warmstart, Dreamer pretrain
@@ -53,7 +54,7 @@ tests/                    # python -m unittest discover -s tests
 
 ## Architecture
 
-### Network (`net.py`)
+### Network (`legacy/net.py`)
 
 ```
 [obs(115) | feat(93) | action_emb(16)] → 2-Layer MLP → LSTM → Policy + PopArt Value
@@ -65,7 +66,7 @@ tests/                    # python -m unittest discover -s tests
 - **Value Head:** PopArt-normalized with adaptive weight correction
 - **Init:** Orthogonal initialization (gain=sqrt(2), policy gain=0.01)
 
-### Feature Engineering (`feature_engineer.py`)
+### Feature Engineering (`legacy/feature_engineer.py`)
 
 93 handcrafted features from the `simple115v2` representation:
 
@@ -80,11 +81,12 @@ tests/                    # python -m unittest discover -s tests
 | Formation              | 3    | Players ahead/behind ball, balance         |
 | Offside                | 2    | Offside line, offside flag                 |
 | Zones                  | 5    | Attack/midfield/defense, lateral           |
-| Sticky Actions         | 11   | Sprint, dribble, direction vector          |
-| Game Mode              | 7    | One-hot game mode                          |
-| Reserved               | 8    | Zeros (extensibility)                      |
+| Sticky Actions         | 4    | Sprint, dribble, direction vector          |
+| Closest Opponent       | 1    | Distance to the closest opponent           |
+| Game Mode              | 7    | Meant as game mode; reads `obs[98:105]`, which is part of the active-player one-hot (fixed as `v2` in `main/`) |
+| Unused                 | 13   | Zeros                                      |
 
-### League System (`league_learner.py`)
+### League System (`legacy/league_learner.py`)
 
 ```
                     ┌─────────────┐
@@ -113,25 +115,27 @@ tests/                    # python -m unittest discover -s tests
 
 ```bash
 # Environment
-conda create -n gfootball python=3.10 -y
+conda create -n gfootball python=3.12 -y
 conda activate gfootball
 
 # PyTorch (adjust CUDA version as needed)
 pip install torch --index-url https://download.pytorch.org/whl/cu121
 
-# Dependencies
-pip install gfootball ray numpy trueskill pyarrow
+# gfootball (prebuilt wheel in the repo) and dependencies incl. deep-rl-architectures
+pip install gfootball-2.10.2-cp312-cp312-linux_x86_64.whl
+pip install -r requirements.txt
 ```
 
 ---
 
-## Quick Start
+## Quick Start (IMPALA baseline, `legacy/`)
+
+The legacy scripts are kept as they produced the demo video. Their `__main__` blocks still hold Windows paths (`warmstart_path`, `expert_parquet` in `legacy/league_learner.py`, the default parquet in `legacy/bc_train.py`); edit them before running. `legacy/league_learner.py` calls `ray.init` itself; on a machine with a shared Ray cluster use the `main/` pipeline instead.
 
 ### 1) Behavioral Cloning Warmstart
 
 ```bash
-cd main
-python bc_train.py expert.parquet bc_warmstart.pt
+python legacy/bc_train.py <path>/expert.parquet bc_warmstart.pt
 ```
 
 Trains a policy network supervised on expert data (20 epochs, ~45% val accuracy).
@@ -139,7 +143,7 @@ Trains a policy network supervised on expert data (20 epochs, ~45% val accuracy)
 ### 2) League Training
 
 ```bash
-python league_learner.py
+python legacy/league_learner.py
 ```
 
 Starts the full league training with:
@@ -150,7 +154,7 @@ Starts the full league training with:
 
 ### Configuration
 
-Hyperparameters are directly configurable in the `__main__` block of `league_learner.py`:
+Hyperparameters are directly configurable in the `__main__` block of `legacy/league_learner.py`:
 
 | Parameter          | Default | Description                            |
 |--------------------|:-------:|----------------------------------------|
@@ -203,7 +207,7 @@ The agent achieves after approximately 100 updates:
 
 ### Training from Scratch
 ```bash
-python main/train.py '{"agent": "impala"}'
+python main/train.py '{"agent": "impala", "paths": {"warmstart": null, "expert": null}}'
 python main/train.py '{"agent": "dreamer"}'
 GF_RUN=GPU_D0 python main/train.py
 ```
@@ -215,8 +219,8 @@ python main/train.py '{"mode": "gen_expert"}'
 python main/train.py '{"mode": "bc"}'
 python main/train.py '{"agent": "impala"}'
 ```
-`gen_expert` writes the lake dataset `expert` (new version per call). `bc` trains on `paths.expert` and writes a run of kind `bc` whose `checkpoints/final.pt` is the warmstart; the run records the dataset name and version. `train` reads `paths.warmstart` and `paths.expert` (IMPALA; dreamer defaults to `None` for both and raises on a configured source; the expert gate `impala.expert_threshold` closes at >70% vs the hard bot).
-`paths` entries accept `lake:expert` (latest), `lake:expert@3` (pinned version), `lake:bc` (newest bc run), `lake:bc@<run_id>`, a plain file path, or `None` (off). A configured source that cannot be resolved or does not fit the network aborts the start with an error. Resume: `"resume": "<run_id>"` or `"latest"` continues that run, `"resume": "<checkpoint path>"` starts a new run, copies the source run's league snapshots into it and records `resume_source`. Resuming a run keeps its original pinned sources; `final.pt` wins over an older `ckpt_<n>.pt`; `wall_s` continues.
+`gen_expert` writes the lake dataset `expert` (new version per call). `bc` trains on `paths.expert` and writes a run of kind `bc` whose `checkpoints/final.pt` is the warmstart; the run records the dataset name and version. `train` reads `paths.warmstart` and `paths.expert` (IMPALA; the expert gate `impala.expert_threshold` closes at >= 70 % win rate after at least 20 games vs the hard bot). Dreamer defaults to `None` for both; `paths.warmstart` takes `lake:dreamer_pretrain[@<run_id>]` or a checkpoint file, and `paths.expert` is required when `dreamer.expert_frac` or `bc_lr` is above 0.
+`paths` entries accept `lake:expert` (latest), `lake:expert@3` (pinned version), `lake:bc` (newest bc run), `lake:bc@<run_id>`, `lake:dreamer_pretrain`, `lake:dreamer_pretrain@<run_id>`, a plain file path, or `None` (off). A configured source that cannot be resolved or does not fit the network aborts the start with an error. Resume: `"resume": "<run_id>"` or `"latest"` continues that run, `"resume": "<checkpoint path>"` starts a new run, copies the source run's league snapshots into it and records `resume_source`. Resuming a run keeps its original pinned sources; `final.pt` wins over an older `ckpt_<n>.pt`; `wall_s` continues.
 
 ### Lake layout
 One lake root per project: `CONFIG["lake"]` (default `lake/` in the repo, `GF_LAKE` overrides).
@@ -233,7 +237,7 @@ Streams: `metrics` (one row per log line), `games` (one row per finished game), 
 
 ### Dreamer with expert pretraining
 
-The strongest setup is DreamerV3 (GRU 1024, discrete actor) pretrained on the Kaggle expert data (20k world-model steps plus 5k BC and actor-critic steps), then trained online for 20 h in the PFSP league with 25 % expert replay. Presets in `main/train.py`: `DGX_DP13` (pretrain) and `DGX_D13` (online); `DGX_D14` repeats it with seed 1, `DGX_D15` continues from D13.
+The strongest setup is DreamerV3 (GRU 1024, discrete actor) pretrained on the Kaggle expert data (20k world-model steps plus 5k BC and actor-critic steps), then trained online for 20 h in the PFSP league with 25 % expert replay. Presets in `main/train.py`: `DGX_DP13` (pretrain) and `DGX_D13` (online); `DGX_DP14` then `DGX_D14` repeat it with seed 1 (D14 warm-starts from the newest pretrain, so run DP14 directly before it); `DGX_D15` continues from the D13 run id pinned in `train.py`. The expert data is the Kaggle expert upload imported as lake dataset `expert` (version 4 is pinned); run ids and the video `CONFIG` refer to the lake these runs were trained in.
 
 ```bash
 GF_RUN=DGX_DP13 python main/train.py
@@ -251,7 +255,7 @@ Points vs the hard bot, `(wins + draws/2) / games`, 100 games each:
 | D13 `final` | 83 % |
 | D14 `final` (seed 1) | 71.5 % |
 
-Checkpoints of one run differ by up to 20 points and seeds by about 15, so pick checkpoints by a 100-game evaluation.
+Checkpoints of one run differ by up to 20 points and seeds by about 10, so pick checkpoints by a 100-game evaluation.
 
 Features: `CONFIG["env"]["features"]` is `"v1"` (default, layout of all existing checkpoints) or `"v2"` (fixed game_mode slice). Checkpoints store their version and refuse to load into the other one.
 
@@ -273,4 +277,4 @@ python -m unittest discover -s tests
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+No license file yet.

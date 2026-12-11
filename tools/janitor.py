@@ -8,7 +8,7 @@ import threading
 import time
 import urllib.request
 
-BASE = '/home/john/ray_gfootball/.worktrees/dreamer'
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG = {
     'interval_s': 1800,
     'grace_s': 10,

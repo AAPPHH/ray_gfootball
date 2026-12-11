@@ -7,10 +7,10 @@
 #SBATCH --mem=256G
 #SBATCH --gres=gpu:2
 #SBATCH --time=3-00:00:00
-#SBATCH --output=/home/john/ray_gfootball/.worktrees/dreamer/lake/ray/ray-%j.log
+#SBATCH --output=lake/ray/ray-%j.log
 set -euo pipefail
 ENV_DIR=/home/john/miniforge/envs/football-dev
-LOG_DIR=/home/john/ray_gfootball/.worktrees/dreamer/lake/ray
+LOG_DIR=$SLURM_SUBMIT_DIR/lake/ray
 NUM_GPUS=${SLURM_GPUS_ON_NODE:-2}
 STATE_FILE=$LOG_DIR/current.env
 GPU_CSV=$LOG_DIR/gpu_${SLURM_JOB_ID}.csv
