@@ -277,4 +277,4 @@ python -m unittest discover -s tests
 
 ## License
 
-No license file yet.
+MIT, see [LICENSE](LICENSE).
